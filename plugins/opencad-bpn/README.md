@@ -27,7 +27,7 @@ are never changed.
 | `BPNLAYERS [file.csv]` | Creates the BPN layers. A CSV (`examples/layers-template.csv`) renames them to your office standard. |
 | `BPNIMPORT [order] file` | Imports survey points from CSV/TXT: comma, semicolon, tab or space separated, decimal comma or point, optional header; orders `AUTO`, `PENZD`, `PNEZD`, `ENZ`, `NEZ`. The separator is read from the first lines of the file; in a comma-separated file decimals must be points, otherwise `12,50` and `12.50` both work. Warns about lat/long or out-of-range coordinates. |
 | `BPNSHPIN file.shp [LAYER name]` | Imports a shapefile. Polygons become closed polylines on `BPN_BIDANG` with their NIB written inside (holes as their own closed polylines, each part of a multi-part polygon as its own parcel); points become survey points with their names; lines become polylines on `SHP_<name>`. The `.prj` is read and the shapes are converted into the drawing's zone from another TM-3 zone, UTM or another Transverse Mercator grid, or latitude/longitude (WGS84/DGN95/SRGI). With no zone set, the zone is taken from the file. Every attribute is kept on its shape (XDATA `BPN_SHP`). Text is read as the `.cpg` says (UTF-8 or Windows-1252). Other datums are refused with the `ogr2ogr` command that converts them. |
-| `BPNSHPOUT [TITIK] [REPLACE] file` | Exports the parcels (selected, or all on the parcel layer) as polygons with `NIB`, `LUAS` (area, holes taken out), `KELILING` (perimeter) and every attribute they came in with, plus the `.shx`, `.dbf`, a `.cpg` (UTF-8) and a `.prj` for the drawing's TM-3 zone. Holes go back inside their parcel. Arcs are written as chords within 1 mm. `TITIK` exports the survey points instead (PointZ with `NAMA`, `X`, `Y`, `Z`). An existing file is not overwritten unless you add `REPLACE`. |
+| `BPNSHPOUT [TITIK] [REPLACE] file` | Exports the parcels (selected, or all on the parcel layer) as polygons with `NIB`, `LUAS` (area, holes taken out), `KELILING` (perimeter) and every attribute they came in with, plus the `.shx`, `.dbf`, a `.cpg` (UTF-8) and a `.prj` for the drawing's TM-3 zone. Holes go back inside their parcel. Arcs are written as chords within 1 mm. `TITIK` exports the survey points instead (PointZ with `NAMA`, `X`, `Y`, `Z`). An existing file is not overwritten unless you add `REPLACE`. `TITIK` and `REPLACE` may come before or after the file name. |
 | `BPNBASEMAP file` | Attaches a picture on `BPN_PETA_DASAR`, placed by its own coordinates, without changing the current layer. Placement comes from the GeoTIFF tags (including PixelIsPoint) or from a world file (`.tfw`, `.jgw`, `.pgw`, `.wld` …, rotation included). It refuses, and attaches nothing, when the picture is in another TM-3 zone, in latitude/longitude, or has no georeference; it prints the `gdalwarp` command that fixes it. ECW/JP2/SID are converted with your own GDAL (see below). |
 | `BPNGEO lat lon [name]` | Places a point from latitude/longitude (decimal or DMS, `S`/`W` or minus for south/west) and reports grid scale and convergence. |
 | `BPNLABEL` | Click points to label X/Y (and lat/long with `BPNSET LABEL_LATLON ON`). |
@@ -141,7 +141,22 @@ things to know:
   That is right for BPN parcels, which have no holes; keep or remove it as the
   case needs.
 - Text fields hold at most 254 bytes and numbers at most 19 digits, as in
-  every `.dbf`; trailing spaces are not kept.
+  every `.dbf`; trailing spaces are not kept. Binary and memo columns
+  (FoxPro integer, double, memo) are left out with a note, and empty numbers
+  that GDAL writes as `****` come in empty.
+- `NIB`, `LUAS` and `KELILING` (and `NAMA`, `X`, `Y`, `Z` for points) are
+  always taken from the drawing on export. Where the imported file had its
+  own value and the drawing now gives another, the file's value is kept in a
+  column of its own: `NIB_ASAL`, `LUAS_ASAL`, `KEL_ASAL` (`NAMA_ASAL`,
+  `X_ASAL`, `Y_ASAL`, `Z_ASAL`).
+- Column names that a `.dbf` cannot hold (not ASCII, longer than 10
+  characters, the same name twice) are changed on export, and the change is
+  shown. Heights of imported lines and polygons are not kept (points keep
+  theirs).
+- Exporting a selected parcel takes its holes along even when they are not
+  selected. `REPLACE` writes the whole set first and only then puts it in
+  place, so an old file that another program holds open leaves the old set
+  as it was; an old `.qix`/`.sbn`/`.sbx` index is removed.
 
 ## AutoCAD keys and aliases
 

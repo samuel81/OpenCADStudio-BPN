@@ -1025,3 +1025,375 @@ fn keys_fill_only_free_keys_and_missing_aliases_and_come_out_again() {
     assert!(!h.errors.is_empty());
     std::fs::remove_dir_all(&dir).ok();
 }
+
+// ── Shapefiles: review fixes ────────────────────────────────────────────
+
+/// Write `layer` as `path` (.shp) with its .shx, .dbf and, if given, a .prj.
+fn put_shapefile(path: &std::path::Path, layer: &bpn_core::shp::Layer, prj: Option<&str>) {
+    let files = bpn_core::shp::write(layer, (2026, 12, 12)).unwrap();
+    std::fs::write(path, &files.shp).unwrap();
+    std::fs::write(path.with_extension("shx"), &files.shx).unwrap();
+    std::fs::write(path.with_extension("dbf"), &files.dbf).unwrap();
+    if let Some(p) = prj {
+        std::fs::write(path.with_extension("prj"), p).unwrap();
+    }
+}
+
+fn square_ring(x: f64, y: f64, w: f64, clockwise: bool) -> Vec<bpn_core::shp::P3> {
+    use bpn_core::shp::P3;
+    let mut r = vec![
+        P3::new(x, y, 0.0),
+        P3::new(x, y + w, 0.0),
+        P3::new(x + w, y + w, 0.0),
+        P3::new(x + w, y, 0.0),
+    ];
+    if !clockwise {
+        r.reverse();
+    }
+    r.push(r[0]);
+    r
+}
+
+/// One 40 × 40 m parcel with a 10 × 10 m hole, in TM-3 48.2.
+fn holed_parcel(fields: Vec<bpn_core::shp::Field>, values: Vec<String>) -> bpn_core::shp::Layer {
+    use bpn_core::shp::{Feature, Geometry, Kind, Layer};
+    Layer {
+        kind: Kind::Polygon,
+        has_z: false,
+        fields,
+        features: vec![Feature {
+            geometry: Geometry::Parts(vec![
+                square_ring(236000.0, 817000.0, 40.0, true),
+                square_ring(236010.0, 817010.0, 10.0, false),
+            ]),
+            values,
+        }],
+    }
+}
+
+fn tm3_48_2() -> String {
+    bpn_core::shp::prj::tm3(bpn_core::tm3::Tm3Zone::parse("48.2").unwrap())
+}
+
+#[test]
+fn shapefile_with_a_dotted_name_reads_its_own_dbf() {
+    use bpn_core::shp::Field;
+    let dir = temp_dir("shpdot");
+    let main = dir.join("bidang.v2.shp");
+    put_shapefile(
+        &main,
+        &holed_parcel(vec![Field::text("PEMILIK", 10)], vec!["Siti".into()]),
+        Some(&tm3_48_2()),
+    );
+    // bidang.v2.shp writes bidang.v2.dbf; a different bidang.dbf sits beside it.
+    let decoy = dir.join("bidang.shp");
+    put_shapefile(
+        &decoy,
+        &holed_parcel(vec![Field::text("SALAH", 10)], vec!["x".into()]),
+        None,
+    );
+    let mut h = TestHost::default();
+    h.run("BPNZONE 48.2");
+    h.run(&format!("BPNSHPIN {}", main.display()));
+    assert!(h.errors.is_empty(), "{:?}", h.errors);
+    assert!(h.said("(PEMILIK)"), "{:?}", h.out);
+    assert!(!h.said("SALAH"), "{:?}", h.out);
+    std::fs::remove_dir_all(&dir).ok();
+}
+
+#[test]
+fn shapefile_odd_names_nulls_and_reserved_columns() {
+    use bpn_core::shp::Field;
+    let dir = temp_dir("shpodd");
+    let input = dir.join("persil.shp");
+    // A non-ASCII column name (GDAL writes UTF-8 names), a null NIB written as
+    // asterisks, and a LUAS that is not what the drawing measures.
+    put_shapefile(
+        &input,
+        &holed_parcel(
+            vec![
+                Field::number("NIB", 14, 0),
+                Field::number("LUAS", 16, 3),
+                Field::text("PEMILIK_E", 10),
+            ],
+            vec![String::new(), "999.000".into(), "Siti".into()],
+        ),
+        Some(&tm3_48_2()),
+    );
+    let mut dbf = std::fs::read(input.with_extension("dbf")).unwrap();
+    // Third column's name at 32 + 2 * 32 = 96: PEMILIK_É in UTF-8 (10 bytes).
+    dbf[96..107].copy_from_slice(b"PEMILIK_\xC3\x89\0");
+    let hlen = u16::from_le_bytes([dbf[8], dbf[9]]) as usize;
+    dbf[hlen + 1..hlen + 15].copy_from_slice(b"**************");
+    std::fs::write(input.with_extension("dbf"), &dbf).unwrap();
+    std::fs::write(input.with_extension("cpg"), "UTF-8").unwrap();
+
+    let mut h = TestHost::default();
+    h.run("BPNZONE 48.2");
+    h.run(&format!("BPNSHPIN {}", input.display()));
+    assert!(h.errors.is_empty(), "{:?}", h.errors);
+    assert!(
+        h.texts_on("BPN_NIB").is_empty(),
+        "no asterisk label: {:?}",
+        h.texts_on("BPN_NIB")
+    );
+    assert!(h.said("PEMILIK_É"), "{:?}", h.out);
+    assert!(
+        h.said("LUAS_ASAL"),
+        "the import says where the file's LUAS goes: {:?}",
+        h.out
+    );
+
+    let out = dir.join("keluar.shp");
+    h.run(&format!("BPNSHPOUT {}", out.display()));
+    assert!(h.errors.is_empty(), "{:?}", h.errors);
+    assert!(h.said("PEMILIK_É → PEMILIK__"), "{:?}", h.out);
+    let layer = read_shp(&out);
+    let names: Vec<&str> = layer.fields.iter().map(|f| f.name.as_str()).collect();
+    assert_eq!(names, ["NIB", "LUAS", "KELILING", "LUAS_ASAL", "PEMILIK__"]);
+    assert_eq!(value(&layer, 0, "LUAS").parse::<f64>().unwrap(), 1500.0);
+    assert_eq!(value(&layer, 0, "LUAS_ASAL"), "999.000");
+    assert_eq!(value(&layer, 0, "PEMILIK__"), "Siti");
+    assert_eq!(value(&layer, 0, "NIB"), "");
+    std::fs::remove_dir_all(&dir).ok();
+}
+
+#[test]
+fn shapefile_selected_parcel_takes_its_hole_and_imports_never_mix() {
+    use bpn_core::shp::{Field, Geometry};
+    let dir = temp_dir("shpsel");
+    let input = dir.join("persil.shp");
+    put_shapefile(
+        &input,
+        &holed_parcel(vec![Field::text("NIB", 14)], vec!["00001".into()]),
+        Some(&tm3_48_2()),
+    );
+    let mut h = TestHost::default();
+    h.run("BPNZONE 48.2");
+    // The same file twice: two outers on top of each other, two holes.
+    h.run(&format!("BPNSHPIN {}", input.display()));
+    h.run(&format!("BPNSHPIN {}", input.display()));
+    assert!(h.errors.is_empty(), "{:?}", h.errors);
+    let rings = closed_polylines_on(&h, "BPN_BIDANG");
+    assert_eq!(rings.len(), 4);
+    let features: Vec<String> = rings
+        .iter()
+        .map(|(hd, _)| {
+            opencad_bpn::shapefile::decode(h.read_record(*hd, "BPN_SHP").unwrap())
+                .unwrap()
+                .feature
+        })
+        .collect();
+    let mut distinct = features.clone();
+    distinct.sort();
+    distinct.dedup();
+    assert_eq!(distinct.len(), 2, "two imports, two feature ids: {features:?}");
+
+    let all = dir.join("all.shp");
+    h.run(&format!("BPNSHPOUT {}", all.display()));
+    assert!(h.errors.is_empty(), "{:?}", h.errors);
+    let layer = read_shp(&all);
+    assert_eq!(layer.features.len(), 2);
+    for r in 0..2 {
+        assert_eq!(
+            value(&layer, r, "LUAS").parse::<f64>().unwrap(),
+            1500.0,
+            "each keeps one hole"
+        );
+        assert!(matches!(&layer.features[r].geometry, Geometry::Parts(p) if p.len() == 2));
+    }
+
+    // Select only the first outer ring: its hole comes along.
+    let outer = rings
+        .iter()
+        .find(|(_, r)| ring_area(r) > 1000.0)
+        .map(|(hd, _)| *hd)
+        .unwrap();
+    h.selection = vec![outer];
+    let one = dir.join("one.shp");
+    h.run(&format!("BPNSHPOUT {}", one.display()));
+    assert!(h.errors.is_empty(), "{:?}", h.errors);
+    assert!(h.said("Took 1 hole"), "{:?}", h.out);
+    let layer = read_shp(&one);
+    assert_eq!(layer.features.len(), 1);
+    assert_eq!(value(&layer, 0, "LUAS").parse::<f64>().unwrap(), 1500.0);
+    std::fs::remove_dir_all(&dir).ok();
+}
+
+#[test]
+fn shapefile_feature_ids_stay_short_with_long_file_names() {
+    use bpn_core::shp::Field;
+    use ocs_plugin_api::host::XDataValue;
+    let dir = temp_dir("shplong");
+    // 250 characters: the longest name most disks allow with ".shp".
+    let input = dir.join(format!("{}.shp", "p".repeat(250)));
+    put_shapefile(
+        &input,
+        &holed_parcel(vec![Field::text("NIB", 14)], vec!["00001".into()]),
+        Some(&tm3_48_2()),
+    );
+    let mut h = TestHost::default();
+    h.run("BPNZONE 48.2");
+    h.run(&format!("BPNSHPIN {}", input.display()));
+    assert!(h.errors.is_empty(), "{:?}", h.errors);
+    for (hd, _) in closed_polylines_on(&h, "BPN_BIDANG") {
+        for v in &h.read_record(hd, "BPN_SHP").unwrap().values {
+            if let XDataValue::String(s) = v {
+                assert!(s.len() <= 255, "{} bytes", s.len());
+            }
+        }
+    }
+    std::fs::remove_dir_all(&dir).ok();
+}
+
+#[test]
+fn shapefile_with_nothing_to_draw_changes_nothing() {
+    use bpn_core::shp::{Feature, Field, Geometry, Kind, Layer, P3};
+    let dir = temp_dir("shpnull");
+    let input = dir.join("kosong.shp");
+    // Coordinates, but only a ring with no area: nothing to draw.
+    let flat = vec![
+        P3::new(236000.0, 817000.0, 0.0),
+        P3::new(236010.0, 817000.0, 0.0),
+        P3::new(236020.0, 817000.0, 0.0),
+        P3::new(236000.0, 817000.0, 0.0),
+    ];
+    let layer = Layer {
+        kind: Kind::Polygon,
+        has_z: false,
+        fields: vec![Field::text("NIB", 4)],
+        features: vec![
+            Feature {
+                geometry: Geometry::Null,
+                values: vec!["1".into()],
+            },
+            Feature {
+                geometry: Geometry::Parts(vec![flat]),
+                values: vec!["2".into()],
+            },
+        ],
+    };
+    put_shapefile(&input, &layer, Some(&tm3_48_2()));
+    let mut h = TestHost::default();
+    h.run(&format!("BPNSHPIN {}", input.display()));
+    assert!(h.said("no shapes"), "{:?} {:?}", h.out, h.errors);
+    assert!(h.geo.is_none(), "no zone set");
+    assert!(h.xrecords.is_empty(), "no settings stored");
+    assert!(h.layers.is_empty(), "no layers made: {:?}", h.layers);
+    std::fs::remove_dir_all(&dir).ok();
+}
+
+#[test]
+fn shapefile_z_of_polygons_is_reported_as_dropped() {
+    // A PolygonZ file (type 15) made byte by byte, with heights.
+    let dir = temp_dir("shpz");
+    let input = dir.join("z.shp");
+    let pts = [
+        (236000.0, 817000.0),
+        (236000.0, 817010.0),
+        (236010.0, 817010.0),
+        (236000.0, 817000.0),
+    ];
+    let mut c = Vec::new();
+    c.extend_from_slice(&15i32.to_le_bytes());
+    for v in [236000.0f64, 817000.0, 236010.0, 817010.0] {
+        c.extend_from_slice(&v.to_le_bytes());
+    }
+    c.extend_from_slice(&1i32.to_le_bytes());
+    c.extend_from_slice(&4i32.to_le_bytes());
+    c.extend_from_slice(&0i32.to_le_bytes());
+    for (x, y) in pts {
+        c.extend_from_slice(&f64::to_le_bytes(x));
+        c.extend_from_slice(&f64::to_le_bytes(y));
+    }
+    for v in [5.0f64, 8.0, 5.0, 6.0, 8.0, 5.0] {
+        c.extend_from_slice(&v.to_le_bytes());
+    }
+    let mut shp = Vec::new();
+    shp.extend_from_slice(&9994i32.to_be_bytes());
+    shp.extend_from_slice(&[0u8; 20]);
+    shp.extend_from_slice(&(((100 + 8 + c.len()) / 2) as i32).to_be_bytes());
+    shp.extend_from_slice(&1000i32.to_le_bytes());
+    shp.extend_from_slice(&15i32.to_le_bytes());
+    shp.extend_from_slice(&[0u8; 64]);
+    shp.extend_from_slice(&1i32.to_be_bytes());
+    shp.extend_from_slice(&((c.len() / 2) as i32).to_be_bytes());
+    shp.extend_from_slice(&c);
+    std::fs::write(&input, &shp).unwrap();
+    let mut h = TestHost::default();
+    h.run("BPNZONE 48.2");
+    h.run(&format!("BPNSHPIN {}", input.display()));
+    assert!(h.errors.is_empty(), "{:?}", h.errors);
+    assert_eq!(closed_polylines_on(&h, "BPN_BIDANG").len(), 1);
+    assert!(h.said("heights (Z) of lines and polygons were not kept"), "{:?}", h.out);
+    std::fs::remove_dir_all(&dir).ok();
+}
+
+#[test]
+fn shapefile_export_options_case_and_safe_replace() {
+    let dir = temp_dir("shpopt");
+    let mut h = TestHost::default();
+    h.run("BPNZONE 48.2");
+    two_parcels(&mut h);
+    // Options after the name, and an upper-case extension kept.
+    let up = dir.join("OUT.SHP");
+    h.run(&format!("BPNSHPOUT {} REPLACE", up.display()));
+    assert!(h.errors.is_empty(), "{:?}", h.errors);
+    for ext in ["SHP", "SHX", "DBF", "PRJ", "CPG"] {
+        assert!(
+            dir.join(format!("OUT.{ext}")).exists(),
+            "OUT.{ext}: {:?}",
+            std::fs::read_dir(&dir).unwrap().collect::<Vec<_>>()
+        );
+    }
+    assert!(!dir.join("OUT SHP REPLACE.shp").exists());
+    // The same set named in lower case is the same set, and keeps its names.
+    h.run(&format!("BPNSHPOUT {}", dir.join("out.shp").display()));
+    assert!(h.said("already exist"), "{:?} {:?}", h.out, h.errors);
+    h.run(&format!("BPNSHPOUT REPLACE {}", dir.join("out.shp").display()));
+    assert!(h.errors.is_empty(), "{:?}", h.errors);
+    assert!(h.said("to OUT.SHP"), "{:?}", h.out);
+    assert!(!dir.join("out.shp").exists() || dir.join("OUT.SHP").exists());
+    let names: Vec<String> = std::fs::read_dir(&dir)
+        .unwrap()
+        .flatten()
+        .map(|e| e.file_name().to_string_lossy().into_owned())
+        .filter(|n| n.to_lowercase().starts_with("out."))
+        .collect();
+    assert_eq!(names.len(), 5, "one set: {names:?}");
+
+    // An old file that cannot be replaced leaves the whole old set as it was.
+    let out = dir.join("bidang.shp");
+    h.run(&format!("BPNSHPOUT {}", out.display()));
+    assert!(h.errors.is_empty(), "{:?}", h.errors);
+    std::fs::write(dir.join("bidang.qix"), b"old index").unwrap();
+    let before = std::fs::read(&out).unwrap();
+    std::fs::remove_file(out.with_extension("dbf")).unwrap();
+    std::fs::create_dir(out.with_extension("dbf")).unwrap();
+    h.add_parcel(
+        &[
+            (236040.0, 817000.0),
+            (236060.0, 817000.0),
+            (236060.0, 817010.0),
+            (236040.0, 817010.0),
+        ],
+        true,
+    );
+    h.run(&format!("BPNSHPOUT REPLACE {}", out.display()));
+    assert!(h.said("nothing was changed") || h.said("cannot"), "{:?}", h.errors);
+    assert_eq!(std::fs::read(&out).unwrap(), before, "the old .shp is untouched");
+    let leftovers: Vec<_> = std::fs::read_dir(&dir)
+        .unwrap()
+        .flatten()
+        .filter(|e| e.file_name().to_string_lossy().contains("bpn-tmp"))
+        .collect();
+    assert!(leftovers.is_empty(), "{leftovers:?}");
+    // Once it can be replaced, the stale index goes with the old shapes.
+    std::fs::remove_dir(out.with_extension("dbf")).unwrap();
+    h.run(&format!("BPNSHPOUT REPLACE {}", out.display()));
+    assert!(h.errors.is_empty(), "{:?}", h.errors);
+    assert!(h.said("bidang.qix"), "{:?}", h.out);
+    assert!(!dir.join("bidang.qix").exists());
+    assert_eq!(read_shp(&out).features.len(), 3);
+    std::fs::remove_dir_all(&dir).ok();
+}

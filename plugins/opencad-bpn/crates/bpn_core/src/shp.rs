@@ -229,19 +229,18 @@ pub fn read(shp: &[u8], dbf: Option<&[u8]>, cpg: Option<&str>) -> Result<ReadRes
             return Err(format!("record {} has a bad length", geoms.len() + 1));
         }
         let start = at + 8;
-        let stop = start + len as usize * 2;
-        if stop > shp.len() {
-            return Err(format!("the .shp file is cut short in record {}", geoms.len() + 1));
-        }
+        let stop = (len as usize)
+            .checked_mul(2)
+            .and_then(|l| start.checked_add(l))
+            .filter(|&s| s <= shp.len())
+            .ok_or_else(|| format!("the .shp file is cut short in record {}", geoms.len() + 1))?;
         geoms.push(read_shape(&shp[start..stop], kind)?);
         at = stop;
     }
     let (fields, rows, deleted) = match dbf {
         Some(d) => {
             let t = read_dbf(d, cpg)?;
-            if let Some(n) = t.note {
-                notes.push(n);
-            }
+            notes.extend(t.notes);
             (t.fields, t.rows, t.deleted)
         }
         None => {
@@ -378,7 +377,7 @@ struct Table {
     fields: Vec<Field>,
     rows: Vec<Vec<String>>,
     deleted: Vec<bool>,
-    note: Option<String>,
+    notes: Vec<String>,
 }
 
 #[derive(Clone, Copy, PartialEq)]
@@ -398,20 +397,37 @@ fn read_dbf(d: &[u8], cpg: Option<&str>) -> Result<Table, String> {
     if hlen > d.len() || hlen < 33 || rlen == 0 {
         return Err("the .dbf header is damaged".into());
     }
-    let mut fields = Vec::new();
-    let mut offsets = Vec::new();
-    let mut off = 1; // deletion flag
+    // Every column takes its width in the record, but only the ones read
+    // here become fields.
+    struct Column<'a> {
+        name: &'a [u8],
+        kind: char,
+        width: usize,
+        dec: u8,
+        off: usize,
+    }
+    let mut columns = Vec::new();
+    let mut off = 1usize; // deletion flag
     let mut at = 32;
     while at + 32 <= hlen && d[at] != 0x0D {
         let raw = &d[at..at + 11];
         let name_end = raw.iter().position(|&c| c == 0).unwrap_or(11);
-        let name = String::from_utf8_lossy(&raw[..name_end]).trim().to_string();
         let kind = d[at + 11] as char;
-        let len = d[at + 16];
-        let dec = d[at + 17];
-        offsets.push((off, len as usize));
-        off += len as usize;
-        fields.push(Field { name, kind, len, dec });
+        let (len, dec) = (d[at + 16], d[at + 17]);
+        // FoxPro and GDAL keep text columns wider than 255 in two bytes.
+        let width = if kind == 'C' {
+            len as usize + 256 * dec as usize
+        } else {
+            len as usize
+        };
+        columns.push(Column {
+            name: &raw[..name_end],
+            kind,
+            width,
+            dec,
+            off,
+        });
+        off += width;
         at += 32;
     }
     if off > rlen {
@@ -419,7 +435,7 @@ fn read_dbf(d: &[u8], cpg: Option<&str>) -> Result<Table, String> {
     }
     // Which text encoding: the .cpg says, then the language byte, then a guess.
     let mut note = None;
-    let declared = cpg.map(|s| s.trim().to_ascii_uppercase());
+    let declared = cpg.map(|s| s.trim().trim_start_matches('\u{feff}').trim().to_ascii_uppercase());
     let enc = match declared.as_deref() {
         Some("UTF-8" | "UTF8" | "65001") => Some(Encoding::Utf8),
         Some(
@@ -437,45 +453,124 @@ fn read_dbf(d: &[u8], cpg: Option<&str>) -> Result<Table, String> {
             _ => None,
         },
     };
+    // Columns read here: text, numbers, logicals and dates. Binary and memo
+    // columns (FoxPro I, B, Y, T, @, +, O, M and the like) would only come
+    // in as garbage, so they are left out.
+    let decode = |v: &[u8], enc: Encoding| -> String {
+        match enc {
+            Encoding::Utf8 => String::from_utf8_lossy(v).into_owned(),
+            Encoding::Cp1252 => v.iter().map(|&b| cp1252(b)).collect(),
+        }
+    };
+    let mut skipped = Vec::new();
+    let mut cut_wide = Vec::new();
+    let mut kept: Vec<&Column> = Vec::new();
     let mut rows = Vec::with_capacity(nrec.min(d.len() / rlen + 1));
     let mut deleted = Vec::with_capacity(rows.capacity());
-    let mut raw_rows: Vec<Vec<&[u8]>> = Vec::with_capacity(rows.capacity());
+    let mut raw_rows: Vec<&[u8]> = Vec::with_capacity(rows.capacity());
     for r in 0..nrec {
-        let s = hlen + r * rlen;
-        if s + rlen > d.len() {
+        let Some(s) = r.checked_mul(rlen).and_then(|o| o.checked_add(hlen)) else {
+            break;
+        };
+        if s.checked_add(rlen).is_none_or(|e| e > d.len()) {
             break;
         }
         let rec = &d[s..s + rlen];
         deleted.push(rec[0] == b'*');
-        raw_rows.push(offsets.iter().map(|&(o, l)| &rec[o..o + l]).collect());
+        raw_rows.push(rec);
     }
     let enc = enc.unwrap_or_else(|| {
-        let all_utf8 = raw_rows.iter().flatten().all(|v| std::str::from_utf8(v).is_ok());
-        if all_utf8 {
+        let names_utf8 = columns.iter().all(|c| std::str::from_utf8(c.name).is_ok());
+        let all_utf8 = raw_rows.iter().all(|rec| {
+            columns
+                .iter()
+                .all(|c| std::str::from_utf8(&rec[c.off..c.off + c.width]).is_ok())
+        });
+        if all_utf8 && names_utf8 {
             Encoding::Utf8
         } else {
             Encoding::Cp1252
         }
     });
-    for raw in raw_rows {
-        let row = raw
+    let mut fields = Vec::new();
+    for c in &columns {
+        let name = field_name(c.name, enc);
+        if !matches!(c.kind, 'C' | 'N' | 'F' | 'L' | 'D') || c.width == 0 {
+            skipped.push(if name.is_empty() { "(no name)".to_string() } else { name });
+            continue;
+        }
+        if c.width > 254 {
+            cut_wide.push(name.clone());
+        }
+        let (len, dec) = if c.kind == 'C' {
+            (c.width.min(254) as u8, 0)
+        } else {
+            (c.width as u8, c.dec)
+        };
+        fields.push(Field {
+            name,
+            kind: c.kind,
+            len,
+            dec,
+        });
+        kept.push(c);
+    }
+    for rec in raw_rows {
+        let row = kept
             .iter()
-            .map(|v| {
-                let s = match enc {
-                    Encoding::Utf8 => String::from_utf8_lossy(v).into_owned(),
-                    Encoding::Cp1252 => v.iter().map(|&b| cp1252(b)).collect(),
-                };
-                s.trim_matches(|c: char| c == ' ' || c == '\0').to_string()
+            .map(|c| {
+                let s = decode(&rec[c.off..c.off + c.width], enc);
+                let s = s.trim_matches(|ch: char| ch == ' ' || ch == '\0');
+                // GDAL and ArcGIS write an empty number or date as asterisks.
+                if matches!(c.kind, 'N' | 'F' | 'D') && !s.is_empty() && s.bytes().all(|b| b == b'*') {
+                    return String::new();
+                }
+                let mut s = s.to_string();
+                if s.len() > 254 {
+                    let mut cut = 254;
+                    while !s.is_char_boundary(cut) {
+                        cut -= 1;
+                    }
+                    s.truncate(cut);
+                }
+                s
             })
             .collect();
         rows.push(row);
+    }
+    let mut notes: Vec<String> = note.into_iter().collect();
+    if !skipped.is_empty() {
+        notes.push(format!(
+            "column(s) {} hold binary or memo values this plugin cannot read and were left out",
+            skipped.join(", ")
+        ));
+    }
+    if !cut_wide.is_empty() {
+        notes.push(format!(
+            "text column(s) {} are wider than 254 characters; longer values were cut to 254",
+            cut_wide.join(", ")
+        ));
     }
     Ok(Table {
         fields,
         rows,
         deleted,
-        note,
+        notes,
     })
+}
+
+/// A column name as the file stores it: up to the first NUL, in the file's
+/// code page, a character cut off at the end of the 11 bytes dropped.
+fn field_name(raw: &[u8], enc: Encoding) -> String {
+    let s = match enc {
+        Encoding::Utf8 => match std::str::from_utf8(raw) {
+            Ok(s) => s.to_string(),
+            Err(e) if e.error_len().is_none() => String::from_utf8_lossy(&raw[..e.valid_up_to()]).into_owned(),
+            Err(_) => String::from_utf8_lossy(raw).into_owned(),
+        },
+        Encoding::Cp1252 => raw.iter().map(|&b| cp1252(b)).collect(),
+    };
+    s.trim().to_string()
 }
 
 fn cp1252(b: u8) -> char {
@@ -687,8 +782,47 @@ pub fn format_number(v: f64, dec: u8) -> String {
     }
 }
 
+/// Most columns a `.dbf` takes (dBase III and the readers that follow it).
+pub const MAX_FIELDS: usize = 255;
+
+/// Make every column name one that [`write`] takes: ASCII letters, digits
+/// and `_` (anything else becomes `_`), 1 to 10 characters, no two the same
+/// in any letter case. Names already valid and unique stay as they are.
+/// Returns each change as `(old, new)`.
+pub fn fix_field_names(fields: &mut [Field]) -> Vec<(String, String)> {
+    let mut changed = Vec::new();
+    let mut taken: Vec<String> = Vec::new();
+    for f in fields.iter_mut() {
+        let mut base: String = f
+            .name
+            .chars()
+            .map(|c| if c.is_ascii_alphanumeric() || c == '_' { c } else { '_' })
+            .take(10)
+            .collect();
+        if base.is_empty() {
+            base = "FIELD".into();
+        }
+        let mut name = base.clone();
+        let mut k = 1;
+        while taken.iter().any(|t| t.eq_ignore_ascii_case(&name)) {
+            let tail = format!("_{k}");
+            let keep = 10usize.saturating_sub(tail.len()).min(base.len());
+            name = format!("{}{tail}", &base[..keep]);
+            k += 1;
+        }
+        taken.push(name.clone());
+        if name != f.name {
+            changed.push((std::mem::replace(&mut f.name, name.clone()), name));
+        }
+    }
+    changed
+}
+
 fn write_dbf(layer: &Layer, (y, m, d): (u16, u8, u8)) -> Result<Vec<u8>, String> {
     let n = layer.fields.len();
+    if n > MAX_FIELDS {
+        return Err(format!("{n} columns; a .dbf holds at most {MAX_FIELDS}"));
+    }
     for f in &layer.fields {
         if f.name.is_empty() || f.name.len() > 10 || !f.name.is_ascii() {
             return Err(format!("field name {:?} must be 1 to 10 ASCII characters", f.name));
@@ -784,9 +918,11 @@ fn open_ring(part: &[P3]) -> Vec<Pt> {
 
 /// Sort a polygon record's rings into outer rings and holes. The format
 /// puts outer rings clockwise and holes counter-clockwise; a hole goes to
-/// the smallest outer ring that contains it. Files that ignore the rule
+/// an outer ring that contains it (see below). Files that ignore the rule
 /// (every ring the same way round) get every ring as an outer ring, and a
-/// "hole" that no outer ring contains becomes an outer ring too.
+/// "hole" that no outer ring contains becomes an outer ring too. A hole
+/// goes to the smallest outer ring that is larger than it and holds most of
+/// its corners, so an island inside a hole never takes the hole.
 pub fn polygons(parts: &[Vec<P3>]) -> Vec<Polygon> {
     let rings: Vec<Vec<Pt>> = parts.iter().map(|p| open_ring(p)).filter(|r| r.len() >= 3).collect();
     let areas: Vec<f64> = rings.iter().map(|r| polygon_signed_area(r)).collect();
@@ -808,17 +944,28 @@ pub fn polygons(parts: &[Vec<P3>]) -> Vec<Polygon> {
         }
     }
     for h in holes {
+        // The host is larger than the hole and has the hole's corners
+        // inside it (most of them: a corner may sit on the boundary). An
+        // island drawn inside the hole is smaller, so it never hosts it.
+        let hole_area = polygon_signed_area(&h).abs();
         let probe = interior_point(&h).unwrap_or(h[0]);
-        let host = out
-            .iter()
-            .enumerate()
-            .filter(|(_, p)| point_in_polygon(probe, &p.outer))
-            .min_by(|a, b| {
-                polygon_signed_area(&a.1.outer)
-                    .abs()
-                    .total_cmp(&polygon_signed_area(&b.1.outer).abs())
-            })
-            .map(|(i, _)| i);
+        let smallest = |test: &dyn Fn(&Polygon) -> bool| {
+            out.iter()
+                .enumerate()
+                .filter(|(_, p)| polygon_signed_area(&p.outer).abs() > hole_area && test(p))
+                .min_by(|a, b| {
+                    polygon_signed_area(&a.1.outer)
+                        .abs()
+                        .total_cmp(&polygon_signed_area(&b.1.outer).abs())
+                })
+                .map(|(i, _)| i)
+        };
+        let host = smallest(&|p: &Polygon| {
+            let inside = h.iter().filter(|&&q| point_in_polygon(q, &p.outer)).count();
+            2 * inside > h.len()
+        })
+        // Every corner on the boundary: fall back to a point inside the hole.
+        .or_else(|| smallest(&|p: &Polygon| point_in_polygon(probe, &p.outer)));
         match host {
             Some(i) => out[i].holes.push(h),
             None => out.push(Polygon {
@@ -991,10 +1138,7 @@ pub mod prj {
                 self.at += 1;
             }
         }
-        fn node(&mut self, depth: usize) -> Result<Node, String> {
-            if depth > 32 {
-                return Err("the .prj is nested too deeply".into());
-            }
+        fn ident(&mut self) -> Result<String, String> {
             self.ws();
             let start = self.at;
             while self.at < self.s.len() && (self.s[self.at].is_ascii_alphanumeric() || self.s[self.at] == b'_') {
@@ -1005,11 +1149,29 @@ pub mod prj {
                 return Err("the .prj is not WKT".into());
             }
             self.ws();
-            let close = match self.s.get(self.at) {
-                Some(b'[') => b']',
-                Some(b'(') => b')',
-                _ => return Err(format!("the .prj has {name} without brackets")),
-            };
+            Ok(name)
+        }
+        fn opening(&self) -> Option<u8> {
+            match self.s.get(self.at) {
+                Some(b'[') => Some(b']'),
+                Some(b'(') => Some(b')'),
+                _ => None,
+            }
+        }
+        fn node(&mut self, depth: usize) -> Result<Node, String> {
+            let name = self.ident()?;
+            if self.opening().is_none() {
+                return Err(format!("the .prj has {name} without brackets"));
+            }
+            self.body(name, depth)
+        }
+        fn body(&mut self, name: String, depth: usize) -> Result<Node, String> {
+            if depth > 32 {
+                return Err("the .prj is nested too deeply".into());
+            }
+            let close = self
+                .opening()
+                .ok_or_else(|| format!("the .prj has {name} without brackets"))?;
             self.at += 1;
             let mut args = Vec::new();
             loop {
@@ -1043,7 +1205,16 @@ pub mod prj {
                             t.parse().map_err(|_| format!("the .prj has a bad number {t}"))?,
                         ));
                     }
-                    Some(_) => args.push(Arg::Node(self.node(depth + 1)?)),
+                    Some(_) => {
+                        // A keyword node, or a bare word such as the EAST
+                        // of AXIS["Easting",EAST] in OGC WKT.
+                        let word = self.ident()?;
+                        if self.opening().is_some() {
+                            args.push(Arg::Node(self.body(word, depth + 1)?));
+                        } else {
+                            args.push(Arg::Text(word));
+                        }
+                    }
                 }
             }
             Ok(Node { name, args })
@@ -1518,5 +1689,240 @@ mod tests {
             .contains("WKT 1"));
         assert!(prj::parse("garbage").is_err());
         assert!(prj::parse("PROJCS[\"a\"").is_err());
+    }
+
+    #[test]
+    fn a_hole_with_an_island_in_it_stays_with_its_outer_ring() {
+        // As GDAL writes MULTIPOLYGON(((0..100),(10..90 hole)),((20..80 island))).
+        let parts = vec![
+            square(0.0, 0.0, 100.0, true),
+            square(10.0, 10.0, 80.0, false),
+            square(20.0, 20.0, 60.0, true),
+        ];
+        let polys = polygons(&parts);
+        assert_eq!(polys.len(), 2);
+        let big = polys
+            .iter()
+            .find(|p| polygon_signed_area(&p.outer).abs() > 9000.0)
+            .unwrap();
+        let island = polys
+            .iter()
+            .find(|p| polygon_signed_area(&p.outer).abs() < 4000.0)
+            .unwrap();
+        assert_eq!(big.holes.len(), 1, "{polys:?}");
+        assert!(island.holes.is_empty(), "{polys:?}");
+        // The parcel's label lands in the ring between the hole and the edge,
+        // not on the island.
+        let q = label_point(big).unwrap();
+        assert!(!point_in_polygon(q, &big.holes[0]), "{q:?}");
+        // A hole whose corners all sit on the outer boundary still finds it.
+        let edge = polygons(&[
+            square(0.0, 0.0, 10.0, true),
+            vec![
+                P3::new(0.0, 0.0, 0.0),
+                P3::new(10.0, 0.0, 0.0),
+                P3::new(5.0, 5.0, 0.0),
+                P3::new(0.0, 0.0, 0.0),
+            ],
+        ]);
+        assert_eq!(edge.len(), 1);
+        assert_eq!(edge[0].holes.len(), 1);
+    }
+
+    #[test]
+    fn ogc_wkt_from_gdal_with_axis_words() {
+        // gdalsrsinfo -o wkt1 EPSG:23834, EPSG:4326 and EPSG:32749 (GDAL 3.8).
+        let tm3 = r#"PROJCS["DGN95 / Indonesia TM-3 zone 48.2",
+    GEOGCS["DGN95",
+        DATUM["Datum_Geodesi_Nasional_1995",
+            SPHEROID["WGS 84",6378137,298.257223563,
+                AUTHORITY["EPSG","7030"]],
+            AUTHORITY["EPSG","6755"]],
+        PRIMEM["Greenwich",0,
+            AUTHORITY["EPSG","8901"]],
+        UNIT["degree",0.0174532925199433,
+            AUTHORITY["EPSG","9122"]],
+        AUTHORITY["EPSG","4755"]],
+    PROJECTION["Transverse_Mercator"],
+    PARAMETER["latitude_of_origin",0],
+    PARAMETER["central_meridian",106.5],
+    PARAMETER["scale_factor",0.9999],
+    PARAMETER["false_easting",200000],
+    PARAMETER["false_northing",1500000],
+    UNIT["metre",1,
+        AUTHORITY["EPSG","9001"]],
+    AXIS["Easting",EAST],
+    AXIS["Northing",NORTH],
+    AUTHORITY["EPSG","23834"]]"#;
+        assert_eq!(prj::parse(tm3).unwrap(), Crs::Tm3(Tm3Zone::parse("48.2").unwrap()));
+        let geo = r#"GEOGCS["WGS 84",
+    DATUM["WGS_1984",
+        SPHEROID["WGS 84",6378137,298.257223563,
+            AUTHORITY["EPSG","7030"]],
+        AUTHORITY["EPSG","6326"]],
+    PRIMEM["Greenwich",0,
+        AUTHORITY["EPSG","8901"]],
+    UNIT["degree",0.0174532925199433,
+        AUTHORITY["EPSG","9122"]],
+    AXIS["Latitude",NORTH],
+    AXIS["Longitude",EAST],
+    AUTHORITY["EPSG","4326"]]"#;
+        assert!(matches!(prj::parse(geo).unwrap(), Crs::Geographic { .. }));
+        let utm = r#"PROJCS["WGS 84 / UTM zone 49S",GEOGCS["WGS 84",DATUM["WGS_1984",SPHEROID["WGS 84",6378137,298.257223563,AUTHORITY["EPSG","7030"]],AUTHORITY["EPSG","6326"]],PRIMEM["Greenwich",0,AUTHORITY["EPSG","8901"]],UNIT["degree",0.0174532925199433,AUTHORITY["EPSG","9122"]],AUTHORITY["EPSG","4326"]],PROJECTION["Transverse_Mercator"],PARAMETER["latitude_of_origin",0],PARAMETER["central_meridian",111],PARAMETER["scale_factor",0.9996],PARAMETER["false_easting",500000],PARAMETER["false_northing",10000000],UNIT["metre",1,AUTHORITY["EPSG","9001"]],AXIS["Easting",EAST],AXIS["Northing",NORTH],AUTHORITY["EPSG","32749"]]"#;
+        match prj::parse(utm).unwrap() {
+            Crs::Tm { tm, .. } => assert_eq!((tm.lon0, tm.k0), (111.0, 0.9996)),
+            other => panic!("{other:?}"),
+        }
+        // A bare word where a node belongs is still refused, never a hang.
+        assert!(prj::parse("EAST").is_err());
+        assert!(prj::parse("PROJCS[\"a\",#]").is_err());
+    }
+
+    /// A `.dbf` built byte by byte: columns as (raw name, type, len, dec)
+    /// and records as their raw bytes after the deletion flag.
+    fn raw_dbf(cols: &[(&[u8], u8, u8, u8)], recs: &[&[u8]]) -> Vec<u8> {
+        let width: usize = cols
+            .iter()
+            .map(|&(_, k, l, d)| {
+                if k == b'C' {
+                    l as usize + 256 * d as usize
+                } else {
+                    l as usize
+                }
+            })
+            .sum();
+        let hlen = 32 + 32 * cols.len() + 1;
+        let mut out = vec![0x03, 126, 1, 1];
+        out.extend_from_slice(&(recs.len() as u32).to_le_bytes());
+        out.extend_from_slice(&(hlen as u16).to_le_bytes());
+        out.extend_from_slice(&((width + 1) as u16).to_le_bytes());
+        out.extend_from_slice(&[0u8; 20]);
+        for &(name, k, l, d) in cols {
+            let mut n = [0u8; 11];
+            n[..name.len()].copy_from_slice(name);
+            out.extend_from_slice(&n);
+            out.push(k);
+            out.extend_from_slice(&[0u8; 4]);
+            out.push(l);
+            out.push(d);
+            out.extend_from_slice(&[0u8; 14]);
+        }
+        out.push(0x0D);
+        for r in recs {
+            assert_eq!(r.len(), width);
+            out.push(b' ');
+            out.extend_from_slice(r);
+        }
+        out.push(0x1A);
+        out
+    }
+
+    fn two_points() -> Files {
+        let layer = Layer {
+            kind: Kind::Point,
+            has_z: false,
+            fields: vec![],
+            features: vec![
+                Feature {
+                    geometry: Geometry::Points(vec![P3::new(1.0, 1.0, 0.0)]),
+                    values: vec![],
+                },
+                Feature {
+                    geometry: Geometry::Points(vec![P3::new(2.0, 2.0, 0.0)]),
+                    values: vec![],
+                },
+            ],
+        };
+        write(&layer, (2026, 1, 1)).unwrap()
+    }
+
+    #[test]
+    fn odd_dbf_columns_names_and_nulls() {
+        let f = two_points();
+        // 11 name bytes and no NUL, the last UTF-8 character cut in half (as
+        // GDAL leaves a long name); a FoxPro integer column; a null number
+        // written as asterisks; a 300-character text column.
+        let long = "x".repeat(300);
+        let mut r1 = Vec::new();
+        r1.extend_from_slice(b"Siti  ");
+        r1.extend_from_slice(&7i32.to_le_bytes());
+        r1.extend_from_slice(b"******");
+        r1.extend_from_slice(long.as_bytes());
+        let mut r2 = Vec::new();
+        r2.extend_from_slice("Ñoño  ".as_bytes()[..6].as_ref());
+        r2.extend_from_slice(&8i32.to_le_bytes());
+        r2.extend_from_slice(b"    12");
+        r2.extend_from_slice(" ".repeat(300).as_bytes());
+        let dbf = raw_dbf(
+            &[
+                (b"PEMILIK_AB\xC3", b'C', 6, 0),
+                (b"JUMLAH", b'I', 4, 0),
+                (b"NIB", b'N', 6, 0),
+                (b"KET", b'C', 44, 1),
+            ],
+            &[&r1, &r2],
+        );
+        let r = read(&f.shp, Some(&dbf), Some("\u{feff}UTF-8\r\n")).unwrap();
+        let names: Vec<&str> = r.layer.fields.iter().map(|f| f.name.as_str()).collect();
+        assert_eq!(names, ["PEMILIK_AB", "NIB", "KET"]);
+        assert_eq!(r.layer.fields[2].len, 254);
+        assert_eq!(r.layer.features[0].values[0], "Siti");
+        assert_eq!(r.layer.features[0].values[1], "", "asterisks are a null number");
+        assert_eq!(r.layer.features[0].values[2], "x".repeat(254));
+        assert_eq!(r.layer.features[1].values[0], "Ñoño");
+        assert_eq!(r.layer.features[1].values[1], "12");
+        assert!(
+            r.notes.iter().any(|n| n.contains("JUMLAH") && n.contains("left out")),
+            "{:?}",
+            r.notes
+        );
+        assert!(
+            r.notes.iter().any(|n| n.contains("KET") && n.contains("254")),
+            "{:?}",
+            r.notes
+        );
+        // The BOM in the .cpg is no unknown code page.
+        assert!(!r.notes.iter().any(|n| n.contains("code page")), "{:?}", r.notes);
+        // Windows-1252 names come in as their letters.
+        let dbf = raw_dbf(&[(b"PEMILIK\xC9", b'C', 4, 0)], &[b"a   ", b"b   "]);
+        let r = read(&f.shp, Some(&dbf), Some("1252")).unwrap();
+        assert_eq!(r.layer.fields[0].name, "PEMILIKÉ");
+        // ...and can be written again once named validly.
+        let mut layer = r.layer.clone();
+        assert!(write(&layer, (2026, 1, 1)).is_err());
+        let changed = fix_field_names(&mut layer.fields);
+        assert_eq!(changed, vec![("PEMILIKÉ".to_string(), "PEMILIK_".to_string())]);
+        write(&layer, (2026, 1, 1)).unwrap();
+    }
+
+    #[test]
+    fn field_names_are_made_valid_and_unique() {
+        let mut f = vec![
+            Field::text("NIB", 4),
+            Field::text("nib", 4),
+            Field::text("", 4),
+            Field::text("KETERANGAN_PANJANG", 4),
+            Field::text("KETERANGAN", 4),
+            Field::text("no telp", 4),
+        ];
+        let changed = fix_field_names(&mut f);
+        let names: Vec<&str> = f.iter().map(|f| f.name.as_str()).collect();
+        assert_eq!(names, ["NIB", "nib_1", "FIELD", "KETERANGAN", "KETERANG_1", "no_telp"]);
+        assert_eq!(changed.len(), 5);
+        assert!(fix_field_names(&mut f).is_empty(), "valid names stay");
+        let many = Layer {
+            kind: Kind::Point,
+            has_z: false,
+            fields: (0..256).map(|i| Field::text(&format!("F{i}"), 1)).collect(),
+            features: vec![],
+        };
+        assert!(write(&many, (2026, 1, 1)).unwrap_err().contains("255"));
+    }
+
+    #[test]
+    fn a_huge_record_length_is_an_error() {
+        let mut shp = two_points().shp;
+        shp[104..108].copy_from_slice(&i32::MAX.to_be_bytes());
+        assert!(read(&shp, None, None).unwrap_err().contains("cut short"));
     }
 }
