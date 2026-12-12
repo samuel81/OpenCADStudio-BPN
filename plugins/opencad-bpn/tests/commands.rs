@@ -25,6 +25,8 @@ struct TestHost {
     quiet: Vec<String>,
     /// Behave like an older host without `run_command`.
     old_host: bool,
+    /// The error a quiet run reports, as the host's command line would.
+    quiet_error: Option<String>,
     /// Pixel sizes of the pictures this host "can read", by path: the real
     /// host reads them from the file when an image entity is added.
     pictures: HashMap<String, (f64, f64)>,
@@ -166,6 +168,7 @@ impl HostApi for TestHost {
                 self.quiet.push(line);
                 Ok(ocs_plugin_api::host::CommandOutcome {
                     status: "completed".into(),
+                    error: self.quiet_error.clone(),
                     ..Default::default()
                 })
             }
@@ -948,11 +951,15 @@ fn keys_fill_only_free_keys_and_missing_aliases_and_come_out_again() {
     std::fs::create_dir_all(&cfg).unwrap();
     // Only this test reads the config folder.
     std::env::set_var("XDG_CONFIG_HOME", &dir);
-    std::fs::write(
-        cfg.join("settings.json"),
-        r#"{"shortcuts":{"bindings":{"CTRL+F":"FIND","CTRL+1":"PROPERTIES","CTRL+D":"DIST","F3":"TOGGLEOSNAP"}}}"#,
-    )
-    .unwrap();
+    let settings = |rows: &str| {
+        std::fs::write(
+            cfg.join("settings.json"),
+            format!(r#"{{"shortcuts":{{"bindings":{{{rows}}}}}}}"#),
+        )
+        .unwrap()
+    };
+    // The user's own: Ctrl+B already snap, Ctrl+D distance.
+    settings(r#""CTRL+F":"FIND","CTRL+1":"PROPERTIES","CTRL+D":"DIST","CTRL+B":"SNAP","F3":"TOGGLEOSNAP""#);
     let pgp = "; OpenCADStudio command aliases.\nL,        *LINE\nLS,       *LAYERSTATE\n";
     std::fs::write(cfg.join("ocad.pgp"), pgp).unwrap();
 
@@ -977,19 +984,26 @@ fn keys_fill_only_free_keys_and_missing_aliases_and_come_out_again() {
         h.quiet
     );
     assert!(!h.quiet.contains(&"SHORTCUTS SET CTRL+1 PROPERTIES".to_string()));
-    assert!(!h
-        .quiet
-        .iter()
-        .any(|l| l.starts_with("SHORTCUTS SET CTRL+F ") || l.starts_with("SHORTCUTS SET CTRL+D ")));
+    assert!(!h.quiet.iter().any(|l| l.starts_with("SHORTCUTS SET CTRL+F ")
+        || l.starts_with("SHORTCUTS SET CTRL+D ")
+        || l.starts_with("SHORTCUTS SET CTRL+B ")));
+    assert!(h.said("11 AutoCAD key(s) set"), "{:?}", h.out);
     let written = std::fs::read_to_string(cfg.join("ocad.pgp")).unwrap();
     assert!(written.starts_with(pgp));
     assert!(written.contains("DTEXT,") && written.contains("-H,"));
-    assert_eq!(std::fs::read_to_string(cfg.join("ocad.pgp.bak")).unwrap(), pgp);
+    assert_eq!(std::fs::read_to_string(cfg.join("ocad.pgp.bpnkeys-bak")).unwrap(), pgp);
     assert!(h.said("starts again"), "{:?}", h.out);
+    assert!(cfg.join("bpnkeys.json").exists());
 
-    // A second APPLY adds no alias twice.
+    // A second APPLY adds no alias twice and keeps the first backup.
+    std::fs::write(cfg.join("ocad.pgp"), format!("{written}ZZ,*ZOOM\n")).unwrap();
     h.run("BPNKEYS APPLY");
-    assert_eq!(std::fs::read_to_string(cfg.join("ocad.pgp")).unwrap(), written);
+    assert_eq!(
+        std::fs::read_to_string(cfg.join("ocad.pgp")).unwrap(),
+        format!("{written}ZZ,*ZOOM\n")
+    );
+    assert_eq!(std::fs::read_to_string(cfg.join("ocad.pgp.bpnkeys-bak")).unwrap(), pgp);
+    std::fs::write(cfg.join("ocad.pgp"), &written).unwrap();
 
     h.run("BPNKEYS APPLY ALL");
     assert!(
@@ -997,14 +1011,13 @@ fn keys_fill_only_free_keys_and_missing_aliases_and_come_out_again() {
         "{:?}",
         h.quiet
     );
-    assert!(h.said("SHORTCUTS SET CTRL+F FIND puts it back"), "{:?}", h.out);
+    assert!(h.said("Ctrl+F TOGGLEOSNAP (was FIND)"), "{:?}", h.out);
 
-    // REMOVE: as the host would have saved it after APPLY ALL.
-    std::fs::write(
-        cfg.join("settings.json"),
-        r#"{"shortcuts":{"bindings":{"CTRL+F":"TOGGLEOSNAP","CTRL+1":"PROPERTIES","CTRL+2":"ADCENTER","CTRL+D":"TOGGLEDUCS"}}}"#,
-    )
-    .unwrap();
+    // REMOVE: as the host would have saved it after APPLY ALL. The user then
+    // set Ctrl+G themselves.
+    settings(
+        r#""CTRL+F":"TOGGLEOSNAP","CTRL+1":"PROPERTIES","CTRL+2":"ADCENTER","CTRL+D":"TOGGLEDUCS","CTRL+B":"SNAP","CTRL+G":"LINE""#,
+    );
     h.quiet.clear();
     h.run("BPNKEYS REMOVE");
     assert!(h.errors.is_empty(), "{:?}", h.errors);
@@ -1014,12 +1027,67 @@ fn keys_fill_only_free_keys_and_missing_aliases_and_come_out_again() {
         h.quiet
     );
     assert!(h.quiet.contains(&"SHORTCUTS CLEAR CTRL+2".to_string()), "{:?}", h.quiet);
-    assert!(h.quiet.contains(&"SHORTCUTS CLEAR CTRL+D".to_string()), "{:?}", h.quiet);
+    // The user's Ctrl+D comes back; their own Ctrl+B and Ctrl+G stay.
     assert!(
-        !h.quiet.iter().any(|l| l.contains("CTRL+1")),
-        "OpenCADStudio's own keys stay"
+        h.quiet.contains(&"SHORTCUTS SET CTRL+D DIST".to_string()),
+        "{:?}",
+        h.quiet
+    );
+    assert!(
+        !h.quiet
+            .iter()
+            .any(|l| l.contains("CTRL+1") || l.contains("CTRL+B") || l.contains("CTRL+G")),
+        "{:?}",
+        h.quiet
+    );
+    assert!(
+        h.said("Left alone, since they changed after BPNKEYS APPLY"),
+        "{:?}",
+        h.out
     );
     assert_eq!(std::fs::read_to_string(cfg.join("ocad.pgp")).unwrap(), pgp);
+    // A second REMOVE changes no key.
+    h.quiet.clear();
+    h.run("BPNKEYS REMOVE");
+    assert!(h.quiet.is_empty(), "{:?}", h.quiet);
+
+    // The host saved the aliases again (sorted, no comments) before a restart:
+    // REMOVE still finds them by name.
+    std::fs::write(cfg.join("ocad.pgp"), "3P,*3DPOLY\nL,*LINE\nLS,*LAYERSTATE\nXB,*XBIND\n").unwrap();
+    h.run("BPNKEYS REMOVE");
+    assert_eq!(
+        std::fs::read_to_string(cfg.join("ocad.pgp")).unwrap(),
+        "L,*LINE\nLS,*LAYERSTATE\n"
+    );
+
+    // A host that refuses the line: its own reason is shown.
+    settings(r#""CTRL+F":"FIND""#);
+    h.quiet_error = Some("SCRIPTCOMMANDS is 0".into());
+    h.errors.clear();
+    h.run("BPNKEYS APPLY");
+    assert!(
+        h.errors
+            .iter()
+            .any(|e| e.contains("Not set") && e.contains("SCRIPTCOMMANDS is 0")),
+        "{:?}",
+        h.errors
+    );
+    h.quiet_error = None;
+
+    // A default key the user cleared stays cleared.
+    std::fs::write(
+        cfg.join("settings.json"),
+        r#"{"shortcuts":{"bindings":{"CTRL+F":"FIND"},"known_defaults":["CTRL+Q","CTRL+S"]}}"#,
+    )
+    .unwrap();
+    h.quiet.clear();
+    h.run("BPNKEYS APPLY");
+    assert!(
+        !h.quiet.iter().any(|l| l.contains("CTRL+Q ") || l.contains("CTRL+S ")),
+        "{:?}",
+        h.quiet
+    );
+    assert!(h.said("Ctrl+Q (cleared by you)"), "{:?}", h.out);
 
     h.run("BPNKEYS NONSENSE");
     assert!(!h.errors.is_empty());

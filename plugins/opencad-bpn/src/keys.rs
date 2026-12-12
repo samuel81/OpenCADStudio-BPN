@@ -5,9 +5,11 @@
 //! from AutoCAD's defaults with commands OpenCADStudio has: the free Ctrl
 //! keys through the host's own `SHORTCUTS SET` (which saves them in its
 //! settings), and the missing aliases appended to the user's `ocad.pgp`,
-//! each line tagged `; BPNKEYS` so `BPNKEYS REMOVE` can take them out again.
+//! each line tagged `; BPNKEYS`. What APPLY set is also written to
+//! `bpnkeys.json` beside the settings, so `BPNKEYS REMOVE` undoes exactly
+//! that and nothing the user set themselves.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::path::{Path, PathBuf};
 
 use ocs_plugin_api::host::{CommandRequest, HostApi};
@@ -156,6 +158,7 @@ pub const ALIASES: &[(&str, &str)] = &[
     ("-T", "MTEXT"),
     ("TI", "TILEMODE"),
     ("TO", "TOOLBAR"),
+    ("XB", "XBIND"),
     ("UNISOLATE", "UNISOLATEOBJECTS"),
     ("-V", "-VIEW"),
 ];
@@ -163,7 +166,7 @@ pub const ALIASES: &[(&str, &str)] = &[
 /// AutoCAD commands with no OpenCADStudio command, so no alias or key can
 /// reach them yet.
 pub const COMMANDS_NOT_COVERED: &str =
-    "CHANGE (-CH), XBIND (XB), MATCHCELL, RECOVER, REINIT, CUSTOMIZE, TIME, STATUS, DDVPOINT (VP), DDGRIPS (GR), UCSMAN (UC)";
+    "CHANGE (-CH), MATCHCELL, RECOVER, REINIT, CUSTOMIZE, TIME, STATUS, DDVPOINT (VP), DDGRIPS (GR), UCSMAN (UC)";
 
 /// Tag that marks the alias lines this command wrote.
 const TAG: &str = "; BPNKEYS";
@@ -212,7 +215,10 @@ pub fn config_dir() -> Option<PathBuf> {
         PathBuf::from(std::env::var_os("HOME")?)
             .join("Library")
             .join("Application Support")
-    } else if let Some(d) = std::env::var_os("XDG_CONFIG_HOME").filter(|d| !d.is_empty()) {
+    } else if let Some(d) = std::env::var_os("XDG_CONFIG_HOME") {
+        // As the host: a set but empty value is used as it is (a folder
+        // relative to where OpenCADStudio was started, which this plugin
+        // process shares).
         PathBuf::from(d)
     } else {
         PathBuf::from(std::env::var_os("HOME")?).join(".config")
@@ -220,16 +226,36 @@ pub fn config_dir() -> Option<PathBuf> {
     Some(base.join("OpenCADStudio"))
 }
 
+/// The host's saved shortcut table: its rows, and the default keys it has
+/// already been offered (`known_defaults`).
+#[derive(Debug, Default, Clone, PartialEq)]
+pub struct Saved {
+    pub bindings: BTreeMap<String, String>,
+    pub known: BTreeSet<String>,
+}
+
 /// The saved shortcut table, if the settings file can be read.
-pub fn read_bindings(settings_json: &Path) -> Option<BTreeMap<String, String>> {
+pub fn read_saved(settings_json: &Path) -> Option<Saved> {
     let text = std::fs::read_to_string(settings_json).ok()?;
     let v: serde_json::Value = serde_json::from_str(&text).ok()?;
-    let b = v.get("shortcuts")?.get("bindings")?.as_object()?;
-    Some(
-        b.iter()
+    let s = v.get("shortcuts")?;
+    let b = s.get("bindings")?.as_object()?;
+    let known = s
+        .get("known_defaults")
+        .and_then(|k| k.as_array())
+        .map(|k| {
+            k.iter()
+                .filter_map(|x| Some(x.as_str()?.to_ascii_uppercase()))
+                .collect()
+        })
+        .unwrap_or_default();
+    Some(Saved {
+        bindings: b
+            .iter()
             .filter_map(|(k, v)| Some((k.to_ascii_uppercase(), v.as_str()?.to_ascii_uppercase())))
             .collect(),
-    )
+        known,
+    })
 }
 
 /// The aliases of a PGP text, as the host reads them: `ALIAS,*COMMAND`,
@@ -297,71 +323,239 @@ pub fn with_aliases(body: &str, missing: &[(&str, &str)]) -> Option<String> {
     Some(out)
 }
 
-/// The alias file without the lines BPNKEYS added, and how many went.
-pub fn without_aliases(body: &str) -> (String, usize) {
+/// The alias file without the lines BPNKEYS added, and how many went: the
+/// tagged lines, and lines that define exactly an alias BPNKEYS recorded
+/// adding (the host writes its alias file again without comments when the
+/// aliases are saved in ALIASEDIT or Customize, so the tags can be gone).
+pub fn without_aliases(body: &str, recorded: &[(String, String)]) -> (String, usize) {
     let mut removed = 0;
-    let mut out = String::with_capacity(body.len());
+    let mut out: Vec<&str> = Vec::new();
     for line in body.split_inclusive('\n') {
         let t = line.trim_end();
-        if t.ends_with(TAG) || t.starts_with("; AutoCAD aliases added by the BPN plugin") {
-            if t.ends_with(TAG) {
-                removed += 1;
+        if t.starts_with("; AutoCAD aliases added by the BPN plugin") {
+            // And the blank line APPLY put before it.
+            if out.last().is_some_and(|l| l.trim().is_empty()) {
+                out.pop();
             }
             continue;
         }
-        out.push_str(line);
+        let ours = t.ends_with(TAG)
+            || parse_pgp(line)
+                .into_iter()
+                .next()
+                .is_some_and(|(a, c)| recorded.iter().any(|(ra, rc)| *ra == a && *rc == c));
+        if ours {
+            removed += 1;
+            continue;
+        }
+        out.push(line);
     }
-    // Drop the blank line the block started with.
-    while out.ends_with("\n\n") {
-        out.pop();
-    }
-    (out, removed)
+    (out.concat(), removed)
 }
 
-/// What each key needs, given the saved table (`None`: unreadable, so the
-/// host's defaults are assumed).
+/// What each key needs, given the saved table (`None`: no readable
+/// settings file, so the host's defaults are assumed, as the host does).
 #[derive(Debug, PartialEq)]
 pub enum KeyState {
     /// Already does what AutoCAD's key does.
     Same,
-    /// Nothing there: APPLY sets it.
+    /// Nothing there, and OpenCADStudio binds nothing there either: APPLY sets it.
     Free,
+    /// A key OpenCADStudio binds out of the box that the user cleared:
+    /// only APPLY ALL sets it.
+    Cleared,
     /// Something else there: only APPLY ALL changes it.
     Taken(String),
 }
 
-pub fn key_state(key: &Key, bindings: Option<&BTreeMap<String, String>>) -> KeyState {
-    let now = match bindings {
-        Some(b) => b.get(&key.name()).cloned(),
-        None => key.host_default.map(str::to_string).or_else(|| {
-            // Without the file, the keys the host binds out of the box
-            // are the ones that are not free in the table above.
-            (!matches!(
-                key.key,
-                "2" | "3" | "4" | "8" | "B" | "D" | "E" | "G" | "J" | "L" | "M" | "U" | "SHIFT+P"
-            ))
-            .then(|| key.command.to_string())
-        }),
+/// The keys of `KEYS` that OpenCADStudio binds nothing to out of the box.
+const HOST_FREE: &[&str] = &["2", "3", "4", "8", "B", "D", "E", "G", "J", "L", "M", "U", "SHIFT+P"];
+
+impl Key {
+    /// What OpenCADStudio binds to this key out of the box.
+    pub fn host_binding(&self) -> Option<&'static str> {
+        if self.ctrl && HOST_FREE.contains(&self.key) {
+            None
+        } else {
+            Some(self.host_default.unwrap_or(self.command))
+        }
+    }
+}
+
+/// What the key does now, worked out as the host does when it loads its
+/// settings: the saved rows, plus every default the table was never
+/// offered. A default it was offered and lacks is one the user removed.
+pub fn current(key: &Key, saved: Option<&Saved>) -> Option<String> {
+    let name = key.name();
+    let Some(s) = saved else {
+        return key.host_binding().map(str::to_string);
     };
-    match now {
+    if let Some(c) = s.bindings.get(&name) {
+        return Some(c.clone());
+    }
+    // macOS: a table from before Cmd+W closed the drawing still has selection
+    // cycling on Cmd+W; the host moves it to Ctrl+W on load.
+    if name == "CTRL+W"
+        && cfg!(target_os = "macos")
+        && s.bindings.get("CMD+W").map(String::as_str) == Some("TOGGLESELECTIONCYCLING")
+    {
+        return Some("TOGGLESELECTIONCYCLING".into());
+    }
+    match key.host_binding() {
+        Some(d) if !s.known.contains(&name) => Some(d.to_string()),
+        _ => None,
+    }
+}
+
+pub fn key_state(key: &Key, saved: Option<&Saved>) -> KeyState {
+    match current(key, saved) {
         Some(c) if c == key.command => KeyState::Same,
         Some(c) => KeyState::Taken(c),
+        None if key.host_binding().is_some() => KeyState::Cleared,
         None => KeyState::Free,
     }
 }
 
-fn run_quiet(host: &mut dyn HostApi, line: &str) -> bool {
-    match host.run_command(CommandRequest::RunQuiet { line: line.to_string() }) {
-        Ok(outcome) => outcome.error.is_none(),
-        Err(e) if e.contains("not supported") => host.execute_command(line),
-        Err(_) => false,
+// ── What APPLY did ──────────────────────────────────────────────────────
+
+/// One key APPLY set: the command it wrote and what was there before.
+#[derive(Debug, Clone, PartialEq)]
+pub struct KeyRecord {
+    pub key: String,
+    pub set: String,
+    pub before: Option<String>,
+}
+
+/// What BPNKEYS APPLY changed, kept in `bpnkeys.json` so REMOVE undoes
+/// only that.
+#[derive(Debug, Default, Clone, PartialEq)]
+pub struct Record {
+    pub keys: Vec<KeyRecord>,
+    pub aliases: Vec<(String, String)>,
+}
+
+impl Record {
+    pub fn read(path: &Path) -> Result<Record, String> {
+        let text = match std::fs::read_to_string(path) {
+            Ok(t) => t,
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(Record::default()),
+            Err(e) => return Err(format!("cannot read {}: {e}", path.display())),
+        };
+        let v: serde_json::Value =
+            serde_json::from_str(&text).map_err(|e| format!("{} is not readable: {e}", path.display()))?;
+        let str_of = |x: &serde_json::Value, k: &str| x.get(k).and_then(|v| v.as_str()).map(str::to_string);
+        let mut r = Record::default();
+        for k in v.get("keys").and_then(|k| k.as_array()).into_iter().flatten() {
+            if let (Some(key), Some(set)) = (str_of(k, "key"), str_of(k, "set")) {
+                r.keys.push(KeyRecord {
+                    key,
+                    set,
+                    before: str_of(k, "before"),
+                });
+            }
+        }
+        for a in v.get("aliases").and_then(|a| a.as_array()).into_iter().flatten() {
+            if let (Some(alias), Some(command)) = (str_of(a, "alias"), str_of(a, "command")) {
+                r.aliases.push((alias, command));
+            }
+        }
+        Ok(r)
+    }
+
+    pub fn to_json(&self) -> String {
+        let keys: Vec<serde_json::Value> = self
+            .keys
+            .iter()
+            .map(|k| serde_json::json!({"key": k.key, "set": k.set, "before": k.before}))
+            .collect();
+        let aliases: Vec<serde_json::Value> = self
+            .aliases
+            .iter()
+            .map(|(a, c)| serde_json::json!({"alias": a, "command": c}))
+            .collect();
+        let v = serde_json::json!({
+            "about": "Keys and aliases BPNKEYS APPLY set; BPNKEYS REMOVE undoes them.",
+            "keys": keys,
+            "aliases": aliases,
+        });
+        serde_json::to_string_pretty(&v).unwrap_or_default() + "\n"
+    }
+
+    /// Note that APPLY set `key` to `set` over `before`. A key APPLY set
+    /// earlier and still holding that keeps its first `before`.
+    pub fn note_key(&mut self, key: &str, set: &str, before: Option<String>) {
+        if let Some(k) = self.keys.iter_mut().find(|k| k.key == key) {
+            if before.as_deref() != Some(k.set.as_str()) {
+                k.before = before;
+            }
+            k.set = set.to_string();
+        } else {
+            self.keys.push(KeyRecord {
+                key: key.to_string(),
+                set: set.to_string(),
+                before,
+            });
+        }
+    }
+
+    pub fn note_alias(&mut self, alias: &str, command: &str) {
+        if !self.aliases.iter().any(|(a, c)| a == alias && c == command) {
+            self.aliases.push((alias.to_string(), command.to_string()));
+        }
     }
 }
 
-fn write_atomic(path: &Path, body: &str) -> std::io::Result<()> {
-    let tmp = path.with_extension("pgp.bpn-tmp");
-    std::fs::write(&tmp, body)?;
-    std::fs::rename(&tmp, path)
+/// Run a line quietly; the host's own error text when it fails.
+pub(crate) fn run_quiet(host: &mut dyn HostApi, line: &str) -> Result<(), String> {
+    match host.run_command(CommandRequest::RunQuiet { line: line.to_string() }) {
+        Ok(outcome) => match outcome.error {
+            None => Ok(()),
+            Some(e) => Err(e),
+        },
+        Err(e) if e.contains("not supported") => {
+            if host.execute_command(line) {
+                Ok(())
+            } else {
+                Err("the command was not accepted".into())
+            }
+        }
+        Err(e) => Err(e),
+    }
+}
+
+/// Replace a file's contents through a temporary file and a rename. A link
+/// is followed, so the file it points to is the one written, and the
+/// file's permissions are kept.
+pub fn write_atomic(path: &Path, body: &str) -> std::io::Result<()> {
+    let target = std::fs::canonicalize(path).unwrap_or_else(|_| path.to_path_buf());
+    let name = target
+        .file_name()
+        .map(|n| n.to_string_lossy().into_owned())
+        .unwrap_or_default();
+    let tmp = target.with_file_name(format!("{name}.bpn-tmp"));
+    let result = (|| {
+        std::fs::write(&tmp, body)?;
+        if let Ok(m) = std::fs::metadata(&target) {
+            std::fs::set_permissions(&tmp, m.permissions())?;
+        }
+        std::fs::rename(&tmp, &target)
+    })();
+    if result.is_err() {
+        let _ = std::fs::remove_file(&tmp);
+    }
+    result
+}
+
+/// Failed lines, grouped by the host's reason.
+fn failures(failed: &[(String, String)]) -> String {
+    let mut by: BTreeMap<&str, Vec<&str>> = BTreeMap::new();
+    for (what, why) in failed {
+        by.entry(why.as_str()).or_default().push(what.as_str());
+    }
+    by.iter()
+        .map(|(why, what)| format!("{} ({why})", what.join(", ")))
+        .collect::<Vec<_>>()
+        .join("; ")
 }
 
 // ── The command ─────────────────────────────────────────────────────────
@@ -381,27 +575,40 @@ pub fn run(host: &mut dyn HostApi, args: &str) {
 struct Places {
     settings: Option<PathBuf>,
     pgp: Option<PathBuf>,
+    record: Option<PathBuf>,
 }
 
 fn places() -> Places {
     let dir = config_dir();
     Places {
         settings: dir.as_ref().map(|d| d.join("settings.json")),
-        pgp: dir.map(|d| d.join("ocad.pgp")),
+        pgp: dir.as_ref().map(|d| d.join("ocad.pgp")),
+        record: dir.map(|d| d.join("bpnkeys.json")),
     }
 }
 
+/// The backup of the alias file as it was before the first APPLY.
+const BACKUP: &str = "ocad.pgp.bpnkeys-bak";
+
+const ALIAS_SAVE_NOTE: &str = "saving aliases in ALIASEDIT or Customize writes back the list it loaded at start";
+
 fn list(host: &mut dyn HostApi) {
     let p = places();
-    let bindings = p.settings.as_deref().and_then(read_bindings);
+    let saved = p.settings.as_deref().and_then(read_saved);
     let mut same = Vec::new();
     let mut free = Vec::new();
-    let mut taken = Vec::new();
+    let mut kept = Vec::new();
     for key in KEYS {
-        match key_state(key, bindings.as_ref()) {
+        match key_state(key, saved.as_ref()) {
             KeyState::Same => same.push(key.label()),
             KeyState::Free => free.push(format!("{} {} ({})", key.label(), key.command, key.what)),
-            KeyState::Taken(c) => taken.push(format!("{} is {c} here (AutoCAD: {})", key.label(), key.what)),
+            KeyState::Cleared => kept.push(format!(
+                "{} has no command here; you removed {} from it (AutoCAD: {})",
+                key.label(),
+                key.host_binding().unwrap_or(""),
+                key.what
+            )),
+            KeyState::Taken(c) => kept.push(format!("{} is {c} here (AutoCAD: {})", key.label(), key.what)),
         }
     }
     host.push_output("AutoCAD keys and aliases in OpenCADStudio:");
@@ -418,11 +625,11 @@ fn list(host: &mut dyn HostApi) {
             host.push_output(&format!("    {l}"));
         }
     }
-    for t in &taken {
+    for t in &kept {
         host.push_output(&format!("  Kept: {t}. BPNKEYS APPLY ALL changes it."));
     }
     host.push_output(&format!("  Not in OpenCADStudio, so no key: {KEYS_NOT_COVERED}."));
-    if bindings.is_none() {
+    if saved.is_none() {
         host.push_info("  (Your saved shortcuts could not be read, so OpenCADStudio's defaults are shown.)");
     }
     match p.pgp.as_deref().map(std::fs::read_to_string) {
@@ -452,39 +659,64 @@ fn list(host: &mut dyn HostApi) {
     host.push_output("  Change keys in SHORTCUTS (or SHORTCUTS SET CTRL+D DIST); change aliases in ALIASEDIT.");
 }
 
+fn save_record(host: &mut dyn HostApi, path: &Path, record: &Record) -> bool {
+    match write_atomic(path, &record.to_json()) {
+        Ok(()) => true,
+        Err(e) => {
+            host.push_error(&format!(
+                "  Cannot write {}: {e}. BPNKEYS REMOVE will not know what this APPLY changed.",
+                path.display()
+            ));
+            false
+        }
+    }
+}
+
 fn apply(host: &mut dyn HostApi, all: bool) {
     let p = places();
-    let bindings = p.settings.as_deref().and_then(read_bindings);
+    let Some(record_path) = p.record.clone() else {
+        host.push_error("BPNKEYS: OpenCADStudio's settings folder could not be found; nothing was changed.");
+        return;
+    };
+    let mut record = match Record::read(&record_path) {
+        Ok(r) => r,
+        Err(e) => {
+            host.push_error(&format!("BPNKEYS: {e}. Nothing was changed."));
+            return;
+        }
+    };
+    let saved = p.settings.as_deref().and_then(read_saved);
     // Keys.
     let mut set = Vec::new();
-    let mut failed = Vec::new();
+    let mut failed: Vec<(String, String)> = Vec::new();
     let mut changed = Vec::new();
     let mut kept = Vec::new();
     for key in KEYS {
-        let state = key_state(key, bindings.as_ref());
+        let state = key_state(key, saved.as_ref());
         let go = match &state {
             KeyState::Same => false,
             KeyState::Free => true,
-            KeyState::Taken(_) => all,
+            KeyState::Cleared | KeyState::Taken(_) => all,
         };
-        if let (KeyState::Taken(c), false) = (&state, all) {
-            kept.push(format!("{} ({c})", key.label()));
-        }
         if !go {
+            match &state {
+                KeyState::Taken(c) => kept.push(format!("{} ({c})", key.label())),
+                KeyState::Cleared => kept.push(format!("{} (cleared by you)", key.label())),
+                _ => {}
+            }
             continue;
         }
-        if run_quiet(host, &format!("SHORTCUTS SET {} {}", key.name(), key.command)) {
-            match state {
-                KeyState::Taken(c) => changed.push(format!(
-                    "{} {} (was {c}; SHORTCUTS SET {} {c} puts it back)",
-                    key.label(),
-                    key.command,
-                    key.name()
-                )),
-                _ => set.push(format!("{} {}", key.label(), key.command)),
+        let before = current(key, saved.as_ref());
+        match run_quiet(host, &format!("SHORTCUTS SET {} {}", key.name(), key.command)) {
+            Ok(()) => {
+                record.note_key(&key.name(), key.command, before);
+                match state {
+                    KeyState::Taken(c) => changed.push(format!("{} {} (was {c})", key.label(), key.command)),
+                    KeyState::Cleared => changed.push(format!("{} {} (was cleared)", key.label(), key.command)),
+                    _ => set.push(format!("{} {}", key.label(), key.command)),
+                }
             }
-        } else {
-            failed.push(key.label());
+            Err(e) => failed.push((key.label(), e)),
         }
     }
     if set.is_empty() && changed.is_empty() && failed.is_empty() {
@@ -497,6 +729,9 @@ fn apply(host: &mut dyn HostApi, all: bool) {
         for s in set.iter().chain(&changed) {
             host.push_output(&format!("  {s}"));
         }
+        if !set.is_empty() || !changed.is_empty() {
+            host.push_output("  BPNKEYS REMOVE puts these keys back as they were.");
+        }
     }
     if !kept.is_empty() {
         host.push_info(&format!(
@@ -505,10 +740,10 @@ fn apply(host: &mut dyn HostApi, all: bool) {
         ));
     }
     if !failed.is_empty() {
-        host.push_error(&format!(
-            "  This OpenCADStudio build did not take: {}",
-            failed.join(", ")
-        ));
+        host.push_error(&format!("  Not set: {}", failures(&failed)));
+    }
+    if !save_record(host, &record_path, &record) {
+        return;
     }
     // Aliases.
     let Some(pgp) = p.pgp else {
@@ -530,12 +765,24 @@ fn apply(host: &mut dyn HostApi, all: bool) {
         host.push_output("  Every AutoCAD alias is already in your alias file.");
         return;
     };
-    let backup = pgp.with_extension("pgp.bak");
-    if let Err(e) = std::fs::write(&backup, &body) {
-        host.push_error(&format!(
-            "  Cannot back up {}: {e}. No aliases were added.",
-            pgp.display()
-        ));
+    // The first backup is the user's own file; a later APPLY keeps it.
+    let backup = pgp.with_file_name(BACKUP);
+    let first_backup = !backup.exists();
+    if first_backup {
+        if let Err(e) = std::fs::write(&backup, &body) {
+            host.push_error(&format!(
+                "  Cannot back up {}: {e}. No aliases were added.",
+                pgp.display()
+            ));
+            return;
+        }
+    }
+    for (a, c) in &plan.missing {
+        record.note_alias(a, c);
+    }
+    // Recorded first, so REMOVE can find them even if the alias file is
+    // written and this record is not.
+    if !save_record(host, &record_path, &record) {
         return;
     }
     if let Err(e) = write_atomic(&pgp, &new_body) {
@@ -546,69 +793,125 @@ fn apply(host: &mut dyn HostApi, all: bool) {
         return;
     }
     host.push_output(&format!(
-        "  {} AutoCAD alias(es) added to {} (the old file is {}): {}",
+        "  {} AutoCAD alias(es) added to {}: {}",
         plan.missing.len(),
         pgp.display(),
-        backup
-            .file_name()
-            .map(|n| n.to_string_lossy().into_owned())
-            .unwrap_or_default(),
         plan.missing
             .iter()
             .map(|(a, c)| format!("{a}={c}"))
             .collect::<Vec<_>>()
             .join(" ")
     ));
-    host.push_output(
-        "  The aliases work once OpenCADStudio starts again. Until then, leave ALIASEDIT's Apply alone: it saves the list loaded at start.",
-    );
+    host.push_output(&format!(
+        "  {} your alias file as it was before BPNKEYS first changed it is {BACKUP}.",
+        if first_backup { "Backed up:" } else { "Kept:" }
+    ));
+    host.push_output(&format!(
+        "  The aliases work once OpenCADStudio starts again. Until then, {ALIAS_SAVE_NOTE}, without them; BPNKEYS APPLY then adds them again."
+    ));
 }
 
 fn remove(host: &mut dyn HostApi) {
     let p = places();
-    let bindings = p.settings.as_deref().and_then(read_bindings);
-    let mut cleared = Vec::new();
-    for key in KEYS {
-        if key_state(key, None) != KeyState::Free && key.host_default.is_none() {
-            continue; // OpenCADStudio's own key: never touched.
+    let Some(record_path) = p.record.clone() else {
+        host.push_error("BPNKEYS REMOVE: OpenCADStudio's settings folder could not be found; nothing was changed.");
+        return;
+    };
+    let mut record = match Record::read(&record_path) {
+        Ok(r) => r,
+        Err(e) => {
+            host.push_error(&format!("BPNKEYS REMOVE: {e}. Nothing was changed."));
+            return;
         }
-        let now = bindings.as_ref().and_then(|b| b.get(&key.name()).cloned());
-        if now.as_deref() != Some(key.command) {
-            continue;
-        }
-        let line = match key.host_default {
-            Some(d) => format!("SHORTCUTS SET {} {d}", key.name()),
-            None => format!("SHORTCUTS CLEAR {}", key.name()),
-        };
-        if run_quiet(host, &line) {
-            cleared.push(key.label());
-        }
-    }
-    host.push_output(&format!(
-        "BPNKEYS REMOVE: {} key(s) back to OpenCADStudio's own{}",
-        cleared.len(),
-        if cleared.is_empty() {
-            ".".to_string()
-        } else {
-            format!(": {}", cleared.join(" "))
-        }
-    ));
-    if let Some(pgp) = p.pgp {
-        if let Ok(body) = std::fs::read_to_string(&pgp) {
-            let (new_body, n) = without_aliases(&body);
-            if n > 0 {
-                match write_atomic(&pgp, &new_body) {
-                    Ok(()) => host.push_output(&format!(
-                        "  {n} alias(es) BPNKEYS added were taken out of {}; that takes effect when OpenCADStudio starts again.",
-                        pgp.display()
-                    )),
-                    Err(e) => host.push_error(&format!("  Cannot write {}: {e}", pgp.display())),
+    };
+    let saved = p.settings.as_deref().and_then(read_saved);
+    let mut back = Vec::new();
+    let mut yours = Vec::new();
+    let mut failed: Vec<(String, String)> = Vec::new();
+    let mut keep = Vec::new();
+    if saved.is_none() && !record.keys.is_empty() {
+        host.push_error(
+            "BPNKEYS REMOVE: your saved shortcuts could not be read, so no key was changed; SHORTCUTS shows them.",
+        );
+        keep = record.keys.clone();
+    } else {
+        for r in &record.keys {
+            let Some(key) = KEYS.iter().find(|k| k.name() == r.key) else {
+                continue;
+            };
+            let now = current(key, saved.as_ref());
+            if now.as_deref() != Some(r.set.as_str()) {
+                // Changed since APPLY: the user's own now.
+                yours.push(key.label());
+                continue;
+            }
+            let line = match &r.before {
+                Some(b) => format!("SHORTCUTS SET {} {b}", r.key),
+                None => format!("SHORTCUTS CLEAR {}", r.key),
+            };
+            match run_quiet(host, &line) {
+                Ok(()) => back.push(match &r.before {
+                    Some(b) => format!("{} {b}", key.label()),
+                    None => format!("{} cleared", key.label()),
+                }),
+                Err(e) => {
+                    failed.push((key.label(), e));
+                    keep.push(r.clone());
                 }
-            } else {
-                host.push_output("  No alias added by BPNKEYS is in the alias file.");
             }
         }
     }
+    if record.keys.is_empty() {
+        host.push_output("BPNKEYS REMOVE: no key set by BPNKEYS APPLY is on record, so no key was changed.");
+    } else {
+        host.push_output(&format!(
+            "BPNKEYS REMOVE: {} key(s) back as they were before BPNKEYS APPLY{}",
+            back.len(),
+            if back.is_empty() {
+                ".".to_string()
+            } else {
+                format!(": {}", back.join(", "))
+            }
+        ));
+    }
+    if !yours.is_empty() {
+        host.push_info(&format!(
+            "  Left alone, since they changed after BPNKEYS APPLY: {}",
+            yours.join(", ")
+        ));
+    }
+    if !failed.is_empty() {
+        host.push_error(&format!("  Not changed: {}", failures(&failed)));
+    }
+    record.keys = keep;
+    // Aliases.
+    if let Some(pgp) = p.pgp {
+        match std::fs::read_to_string(&pgp) {
+            Ok(body) => {
+                let (new_body, n) = without_aliases(&body, &record.aliases);
+                if n > 0 {
+                    match write_atomic(&pgp, &new_body) {
+                        Ok(()) => {
+                            host.push_output(&format!(
+                                "  {n} alias(es) BPNKEYS added were taken out of {}; that takes effect when OpenCADStudio starts again.",
+                                pgp.display()
+                            ));
+                            host.push_output(&format!(
+                                "  Until then, {ALIAS_SAVE_NOTE}, with them; BPNKEYS REMOVE then takes them out again."
+                            ));
+                        }
+                        Err(e) => host.push_error(&format!("  Cannot write {}: {e}", pgp.display())),
+                    }
+                } else {
+                    host.push_output("  No alias added by BPNKEYS is in the alias file.");
+                }
+            }
+            Err(e) => host.push_error(&format!("  Cannot read the alias file {}: {e}", pgp.display())),
+        }
+    }
+    // The aliases stay on record: a save in ALIASEDIT before a restart can
+    // put them back, and a later REMOVE must still find them.
+    save_record(host, &record_path, &record);
 }
 
 #[cfg(test)]
@@ -654,25 +957,78 @@ mod tests {
         assert_eq!(m.get("LS").map(String::as_str), Some("LAYERSTATE"));
         assert_eq!(m.get("DTEXT").map(String::as_str), Some("TEXT"));
         assert_eq!(m.get("-H").map(String::as_str), Some("HATCH"));
+        assert_eq!(m.get("XB").map(String::as_str), Some("XBIND"));
         // Nothing more to add the second time.
         assert!(with_aliases(&added, &alias_plan(&m).missing).is_none());
-        let (back, n) = without_aliases(&added);
+        let (back, n) = without_aliases(&added, &[]);
         assert_eq!(n, ALIASES.len() - 1);
         assert_eq!(back, body);
     }
 
     #[test]
+    fn remove_keeps_the_users_blank_lines_and_line_ends() {
+        for body in [
+            "L,*LINE\n\n\n",
+            "L,*LINE\r\nLS,*LAYERSTATE\r\n",
+            "\u{feff}; x\nL,*LINE\n",
+            "",
+        ] {
+            let plan = alias_plan(&parse_pgp(body));
+            let added = with_aliases(body, &plan.missing).unwrap();
+            assert_eq!(without_aliases(&added, &[]).0, body, "{body:?}");
+        }
+    }
+
+    #[test]
+    fn recorded_aliases_go_after_the_host_wrote_the_file_without_tags() {
+        // As the host's ALIASEDIT save writes it: sorted, no comments.
+        let body = "3P,*3DPOLY\nDTEXT,*MTEXT\nL,*LINE\nXB,*XBIND\n";
+        let rec = vec![
+            ("3P".to_string(), "3DPOLY".to_string()),
+            ("DTEXT".to_string(), "TEXT".to_string()),
+            ("XB".to_string(), "XBIND".to_string()),
+        ];
+        let (back, n) = without_aliases(body, &rec);
+        assert_eq!(n, 2);
+        // DTEXT now points elsewhere: the user's choice, kept.
+        assert_eq!(back, "DTEXT,*MTEXT\nL,*LINE\n");
+    }
+
+    fn ctrl(k: &str) -> String {
+        format!("{}+{k}", accel())
+    }
+
+    fn find(k: &str) -> &'static Key {
+        KEYS.iter().find(|x| x.key == k && x.ctrl).unwrap()
+    }
+
+    fn saved(rows: &[(&str, &str)], known: Option<&[&str]>) -> Saved {
+        Saved {
+            bindings: rows.iter().map(|(k, v)| (k.to_string(), v.to_string())).collect(),
+            known: known.unwrap_or(&[]).iter().map(|k| k.to_string()).collect(),
+        }
+    }
+
+    /// Every key name OpenCADStudio binds out of the box (as far as `KEYS` goes).
+    fn host_default_names() -> Vec<String> {
+        KEYS.iter()
+            .filter(|k| k.host_binding().is_some())
+            .map(Key::name)
+            .collect()
+    }
+
+    #[test]
     fn key_states() {
-        let mut b = BTreeMap::new();
-        let ctrl = |k: &str| format!("{}+{k}", accel());
-        b.insert(ctrl("F"), "FIND".to_string());
-        b.insert(ctrl("1"), "PROPERTIES".to_string());
-        b.insert(ctrl("D"), "DIST".to_string());
-        let find = |k: &str| KEYS.iter().find(|x| x.key == k && x.ctrl).unwrap();
-        assert_eq!(key_state(find("F"), Some(&b)), KeyState::Taken("FIND".into()));
-        assert_eq!(key_state(find("1"), Some(&b)), KeyState::Same);
-        assert_eq!(key_state(find("D"), Some(&b)), KeyState::Taken("DIST".into()));
-        assert_eq!(key_state(find("2"), Some(&b)), KeyState::Free);
+        let s = saved(
+            &[(&ctrl("F"), "FIND"), (&ctrl("1"), "PROPERTIES"), (&ctrl("D"), "DIST")],
+            None,
+        );
+        assert_eq!(key_state(find("F"), Some(&s)), KeyState::Taken("FIND".into()));
+        assert_eq!(key_state(find("1"), Some(&s)), KeyState::Same);
+        assert_eq!(key_state(find("D"), Some(&s)), KeyState::Taken("DIST".into()));
+        assert_eq!(key_state(find("2"), Some(&s)), KeyState::Free);
+        // Without known_defaults the host fills in its defaults: Ctrl+Q quits.
+        assert_eq!(key_state(find("Q"), Some(&s)), KeyState::Same);
         // Without the settings file the host's defaults are assumed.
         assert_eq!(key_state(find("F"), None), KeyState::Taken("FIND".into()));
         assert_eq!(key_state(find("1"), None), KeyState::Same);
@@ -684,19 +1040,117 @@ mod tests {
     }
 
     #[test]
+    fn a_default_key_the_user_cleared_is_theirs() {
+        let names = host_default_names();
+        let known: Vec<&str> = names.iter().map(String::as_str).collect();
+        // The user removed Ctrl+Q and Ctrl+F in SHORTCUTS; the host saved the
+        // table without them, with every default offered.
+        let rows: Vec<(String, String)> = KEYS
+            .iter()
+            .filter(|k| k.key != "Q" && k.key != "F")
+            .filter_map(|k| Some((k.name(), k.host_binding()?.to_string())))
+            .collect();
+        let rows: Vec<(&str, &str)> = rows.iter().map(|(a, b)| (a.as_str(), b.as_str())).collect();
+        let s = saved(&rows, Some(&known));
+        assert_eq!(key_state(find("Q"), Some(&s)), KeyState::Cleared);
+        assert_eq!(key_state(find("F"), Some(&s)), KeyState::Cleared);
+        assert_eq!(key_state(find("2"), Some(&s)), KeyState::Free);
+        assert_eq!(key_state(find("S"), Some(&s)), KeyState::Same);
+        // A default the table was never offered is filled in, as the host does.
+        let fewer: Vec<&str> = known.iter().copied().filter(|k| *k != ctrl("Q")).collect();
+        let s = saved(&rows, Some(&fewer));
+        assert_eq!(key_state(find("Q"), Some(&s)), KeyState::Same);
+    }
+
+    #[test]
+    fn the_record_keeps_what_was_there_first() {
+        let mut r = Record::default();
+        r.note_key("CTRL+F", "TOGGLEOSNAP", Some("FIND".into()));
+        // A second APPLY over its own value keeps the first before.
+        r.note_key("CTRL+F", "TOGGLEOSNAP", Some("TOGGLEOSNAP".into()));
+        assert_eq!(r.keys[0].before.as_deref(), Some("FIND"));
+        // The user set the key again in between: that is what comes back.
+        r.note_key("CTRL+F", "TOGGLEOSNAP", Some("LINE".into()));
+        assert_eq!(r.keys[0].before.as_deref(), Some("LINE"));
+        r.note_key("CTRL+2", "ADCENTER", None);
+        r.note_alias("3P", "3DPOLY");
+        r.note_alias("3P", "3DPOLY");
+        let dir = std::env::temp_dir().join(format!("bpnkeys-rec-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let p = dir.join("bpnkeys.json");
+        assert_eq!(
+            Record::read(&p).unwrap(),
+            Record::default(),
+            "no file: nothing on record"
+        );
+        write_atomic(&p, &r.to_json()).unwrap();
+        let back = Record::read(&p).unwrap();
+        assert_eq!(back, r);
+        assert_eq!(back.aliases.len(), 1);
+        std::fs::write(&p, "{broken").unwrap();
+        assert!(Record::read(&p).is_err(), "a broken record stops the command");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn writing_follows_a_link_and_keeps_permissions() {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = std::env::temp_dir().join(format!("bpnkeys-link-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(dir.join("dotfiles")).unwrap();
+        let real = dir.join("dotfiles").join("ocad.pgp");
+        std::fs::write(&real, "L,*LINE\n").unwrap();
+        std::fs::set_permissions(&real, std::fs::Permissions::from_mode(0o640)).unwrap();
+        let link = dir.join("ocad.pgp");
+        std::os::unix::fs::symlink(&real, &link).unwrap();
+        write_atomic(&link, "L,*LINE\nLS,*LIST\n").unwrap();
+        assert!(std::fs::symlink_metadata(&link).unwrap().file_type().is_symlink());
+        assert_eq!(std::fs::read_to_string(&real).unwrap(), "L,*LINE\nLS,*LIST\n");
+        assert_eq!(std::fs::metadata(&real).unwrap().permissions().mode() & 0o777, 0o640);
+        assert_eq!(
+            std::fs::read_dir(dir.join("dotfiles")).unwrap().count(),
+            1,
+            "no temp file left"
+        );
+        // A failed write leaves no temp file behind.
+        let missing = dir.join("gone").join("ocad.pgp");
+        assert!(write_atomic(&missing, "x").is_err());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn config_folder_is_found_as_the_host_finds_it() {
+        // No other unit test reads these variables.
+        let old = std::env::var_os("XDG_CONFIG_HOME");
+        std::env::set_var("XDG_CONFIG_HOME", "/cfg");
+        assert_eq!(config_dir(), Some(PathBuf::from("/cfg/OpenCADStudio")));
+        // Set but empty: the host uses it as it is, a folder relative to
+        // where it was started.
+        std::env::set_var("XDG_CONFIG_HOME", "");
+        assert_eq!(config_dir(), Some(PathBuf::from("OpenCADStudio")));
+        match old {
+            Some(v) => std::env::set_var("XDG_CONFIG_HOME", v),
+            None => std::env::remove_var("XDG_CONFIG_HOME"),
+        }
+    }
+
+    #[test]
     fn settings_file_is_read() {
         let dir = std::env::temp_dir().join(format!("bpnkeys-{}", std::process::id()));
         std::fs::create_dir_all(&dir).unwrap();
         let p = dir.join("settings.json");
         std::fs::write(
             &p,
-            r#"{"theme":"x","shortcuts":{"bindings":{"ctrl+f":"find","F3":"TOGGLEOSNAP"}}}"#,
+            r#"{"theme":"x","shortcuts":{"bindings":{"ctrl+f":"find","F3":"TOGGLEOSNAP"},"known_defaults":["CTRL+Q"]}}"#,
         )
         .unwrap();
-        let b = read_bindings(&p).unwrap();
-        assert_eq!(b.get("CTRL+F").map(String::as_str), Some("FIND"));
+        let s = read_saved(&p).unwrap();
+        assert_eq!(s.bindings.get("CTRL+F").map(String::as_str), Some("FIND"));
+        assert!(s.known.contains("CTRL+Q"));
         std::fs::write(&p, "not json").unwrap();
-        assert!(read_bindings(&p).is_none());
+        assert!(read_saved(&p).is_none());
         let _ = std::fs::remove_dir_all(&dir);
     }
 }

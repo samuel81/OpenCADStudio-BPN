@@ -238,7 +238,15 @@ def aliases(tag):
 
 
 before, applied, removed = bindings("before"), bindings("applied"), bindings("removed")
-added = {"2": "ADCENTER", "3": "TOOLPALETTES", "4": "SHEETSET", "8": "QUICKCALC", "B": "SNAP", "D": "TOGGLEDUCS",
+# The user bound Ctrl+B to snap themselves and cleared the host's Ctrl+Q.
+if before.get(f"{accel}+B") != "SNAP" or f"{accel}+Q" in before:
+    bad("the user's own keys were not set up:", before.get(f"{accel}+B"), before.get(f"{accel}+Q"))
+for tag, b in (("APPLY", applied), ("REMOVE", removed)):
+    if b.get(f"{accel}+B") != "SNAP":
+        bad(f"after {tag} the user's Ctrl+B is {b.get(f'{accel}+B')}")
+    if f"{accel}+Q" in b:
+        bad(f"{tag} brought back Ctrl+Q, which the user cleared")
+added = {"2": "ADCENTER", "3": "TOOLPALETTES", "4": "SHEETSET", "8": "QUICKCALC", "D": "TOGGLEDUCS",
          "E": "ISOPLANE", "G": "GRID", "J": "FINALIZE", "L": "ORTHO", "M": "FINALIZE", "U": "POLAR",
          "SHIFT+P": "QUICKPROPERTIES"}
 for k, c in added.items():
@@ -256,7 +264,7 @@ if applied.get(f"{accel}+F") != "FIND":
     bad("APPLY took Ctrl+F from FIND")
 if removed != before:
     bad("REMOVE did not restore the bindings:", {k: (before.get(k), removed.get(k)) for k in set(before) | set(removed) if before.get(k) != removed.get(k)})
-need("keys", "Kept: Ctrl+F is FIND", "Ctrl+2 ADCENTER", "13 AutoCAD key(s) set", "AutoCAD alias(es) added", "No AutoCAD key is missing", "starts again")
+need("keys", "Kept: Ctrl+F is FIND", "Ctrl+2 ADCENTER", "12 AutoCAD key(s) set", "Ctrl+Q (cleared by you)", "AutoCAD alias(es) added", "No AutoCAD key is missing", "starts again")
 a0, a1 = aliases("before"), aliases("applied")
 new = {k: v for k, v in a1.items() if a0.get(k) != v}
 missing_before = [a for a in ("DTEXT", "-LA", "3P", "LS", "-H", "-T", "DC", "MREDO") if a not in a0]
@@ -264,7 +272,7 @@ if missing_before != ["DTEXT", "-LA", "3P", "LS", "-H", "-T", "DC", "MREDO"]:
     bad("the host already had some of the aliases:", [a for a in ("DTEXT", "-LA", "3P") if a in a0])
 if any(k in a0 for k in new):
     bad("APPLY changed an existing alias:", [k for k in new if k in a0])
-if len(new) != 44 or new.get("DTEXT") != "TEXT" or new.get("-LA") != "-LAYER" or new.get("3P") != "3DPOLY":
+if len(new) != 45 or new.get("DTEXT") != "TEXT" or new.get("-LA") != "-LAYER" or new.get("3P") != "3DPOLY":
     bad("APPLY added", len(new), "aliases:", new)
 if not open(os.path.join(W, "ocad.pgp.applied"), encoding="utf-8").read().startswith(
         open(os.path.join(W, "ocad.pgp.before"), encoding="utf-8").read()):
@@ -275,6 +283,13 @@ if "; BPNKEYS" not in open(os.path.join(W, "ocad.pgp.restarted"), encoding="utf-
     bad("the host dropped the BPNKEYS lines on restart")
 if open(os.path.join(W, "ocad.pgp.removed"), encoding="utf-8").read() != open(os.path.join(W, "ocad.pgp.before"), encoding="utf-8").read():
     bad("REMOVE did not restore the alias file")
+if open(os.path.join(W, "ocad.pgp.bpnkeys-bak"), encoding="utf-8").read() != open(os.path.join(W, "ocad.pgp.before"), encoding="utf-8").read():
+    bad("the alias backup is not the file as it was")
+rec_a, rec_r = (json.load(open(os.path.join(W, "bpnkeys.json." + t))) for t in ("applied", "removed"))
+if sorted(k["key"] for k in rec_a["keys"]) != sorted(f"{accel}+{k}" for k in added) or any(k["before"] for k in rec_a["keys"]):
+    bad("bpnkeys.json after APPLY:", rec_a["keys"])
+if rec_r["keys"] or len(rec_a["aliases"]) != 45 or len(rec_r["aliases"]) != 45:
+    bad("bpnkeys.json after REMOVE:", rec_r)
 d = ezdxf.readfile(os.path.join(OUT, "aliases.dxf"))
 if "ALIASTEST" not in d.layers or d.header.get("$CLAYER") != "ALIASTEST":
     bad("-LA did not make and set layer ALIASTEST")

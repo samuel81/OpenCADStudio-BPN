@@ -16,9 +16,7 @@ use bpn_core::nib::{self, NibScheme};
 use bpn_core::survey;
 use bpn_core::tm3::{format_dms, rezone, Tm3Zone};
 use bpn_core::topology::{self, CheckConfig, IssueKind, LabelInput, ParcelInput};
-use ocs_plugin_api::host::{
-    CommandRequest, EntityType, GeoLocation, Handle, HostApi, HostSettingValue, ReaderEntityKind,
-};
+use ocs_plugin_api::host::{EntityType, GeoLocation, Handle, HostApi, HostSettingValue, ReaderEntityKind};
 
 /// Chord tolerance used when arcs are straightened for point tests.
 pub(crate) const SAGITTA: f64 = 0.005;
@@ -175,7 +173,8 @@ pub(crate) fn require_zone(host: &mut dyn HostApi, ctx: &Ctx, verb: &str) -> Opt
 // ── Look and setup ──────────────────────────────────────────────────────
 
 /// Host settings that make up the classic look. Each one is an ordinary
-/// command line, so the user can undo any of them the usual way.
+/// command line, so the user can set any of them back the same way
+/// (most are app preferences, which U does not undo).
 pub const CLASSIC_PROFILE: &[&str] = &[
     "WSCURRENT CLASSIC",
     "SETVAR MENUBAR 1",
@@ -203,13 +202,8 @@ fn classic(host: &mut dyn HostApi, args: &str) {
     let mut failed = Vec::new();
     for line in std::iter::once(background).chain(CLASSIC_PROFILE.iter().copied()) {
         // Quietly: fourteen SETVAR echoes would bury the summary below.
-        let ok = match host.run_command(CommandRequest::RunQuiet { line: line.to_string() }) {
-            Ok(outcome) => outcome.error.is_none(),
-            Err(e) if e.contains("not supported") => host.execute_command(line),
-            Err(_) => false,
-        };
-        if !ok {
-            failed.push(line);
+        if let Err(e) = crate::keys::run_quiet(host, line) {
+            failed.push(format!("{line} ({e})"));
         }
     }
     let space = if black { "black" } else { "dark" };
