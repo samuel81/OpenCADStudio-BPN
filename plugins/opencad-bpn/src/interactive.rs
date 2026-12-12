@@ -225,6 +225,26 @@ impl Survey {
                 let spaced_dms = f.len() >= 4
                     && f[..4].iter().all(|t| num(t).is_some())
                     && f[1..3].iter().all(|t| num(t).is_some_and(|v| (0.0..60.0).contains(&v)));
+                // "45 30 25.40" could be 45°30' at 25.40 m, or 45° at 30 m
+                // named "25.40". Refuse rather than guess: a whole number of
+                // degrees followed by a possible minutes value and a third
+                // number.
+                let whole = |t: &str| !t.is_empty() && t.chars().all(|c| c.is_ascii_digit());
+                if !spaced_dms
+                    && f.len() == 3
+                    && whole(f[0])
+                    && f[1..].iter().all(|t| num(t).is_some())
+                    && num(f[1]).is_some_and(|v| (0.0..60.0).contains(&v))
+                {
+                    return Err(format!(
+                        "'{}' could be degrees and minutes or angle, distance and name; type the angle as one word, e.g. {}-{} or {}°{}' for degrees and minutes, then the distance",
+                        text.trim(),
+                        f[0],
+                        f[1],
+                        f[0],
+                        f[1]
+                    ));
+                }
                 let (angle_text, rest) = if spaced_dms {
                     (f[..3].join(" "), &f[3..])
                 } else {
@@ -325,7 +345,9 @@ impl InteractiveCommand for Survey {
                 "BPNPOLAR  Pick the backsight point [Enter = angles are azimuths from grid north]:".into()
             }
             (Method::Polar, _, _, _) => {
-                format!("{last}BPNPOLAR  Angle Distance [Name] (Enter to finish):")
+                format!(
+                    "{last}BPNPOLAR  Angle Distance [Name], angle as 45.5, 45-30-15 or 45°30'15\" (Enter to finish):"
+                )
             }
             (Method::Ortho, None, _, _) => "BPNORTHO  Pick the baseline start (A):".into(),
             (Method::Ortho, Some(_), None, _) => "BPNORTHO  Pick the baseline end (B):".into(),
@@ -463,6 +485,24 @@ mod tests {
         // Leftovers are refused, not ignored.
         assert!(s.solve("45 25.4 BT1 extra").unwrap_err().contains("too many values"));
         assert!(s.solve("45 70 15 25.4").is_err(), "70 is not minutes");
+        // Degrees and minutes with spaces, then a distance: could also be
+        // angle, distance and a numeric name, so it is refused, not guessed.
+        for reading in ["45 30 25.40", "45 30 101", "45 25.40 101"] {
+            let err = s.solve(reading).unwrap_err();
+            assert!(err.contains("one word"), "{reading}: {err}");
+        }
+        // Written unambiguously, both meanings work.
+        let (p, name) = s.solve("45-30 25.40").unwrap();
+        assert!(p.dist(survey::polar(Pt::new(0.0, 0.0), 45.5, 25.4)) < 1e-9);
+        assert!(name.is_none());
+        let (p, name) = s.solve("45°30' 25.40").unwrap();
+        assert!(p.dist(survey::polar(Pt::new(0.0, 0.0), 45.5, 25.4)) < 1e-9);
+        assert!(name.is_none());
+        let (p, name) = s.solve("45 30 P7").unwrap();
+        assert!(p.dist(survey::polar(Pt::new(0.0, 0.0), 45.0, 30.0)) < 1e-9);
+        assert_eq!(name.as_deref(), Some("P7"));
+        let (_, name) = s.solve("45° 30 101").unwrap();
+        assert_eq!(name.as_deref(), Some("101"));
     }
 
     #[test]

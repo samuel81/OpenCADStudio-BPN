@@ -9,7 +9,9 @@ use crate::geom::Pt;
 
 /// Parse an angle in degrees: decimal (`123.4567`, `123,4567`) or
 /// degrees-minutes-seconds (`123°45'12.5"`, `123-45-12.5`, `123 45 12.5`,
-/// `123d45m12.5s`). A leading `-` negates.
+/// `123d45m12.5s`). A leading `-` negates. Only the last part may have a
+/// fraction (`10.5 30` is refused), and a `-` that is not a separator
+/// between two numbers (`10 -30`, `--5`) is refused rather than guessed at.
 pub fn parse_angle(s: &str) -> Option<f64> {
     let t = s.trim();
     if t.is_empty() {
@@ -19,6 +21,10 @@ pub fn parse_angle(s: &str) -> Option<f64> {
         Some(rest) => (true, rest.trim()),
         None => (false, t),
     };
+    if body.starts_with('-') || body.ends_with('-') || body.contains(" -") || body.contains("- ") || body.contains("--")
+    {
+        return None;
+    }
     let is_sep = |c: char| {
         matches!(
             c,
@@ -34,6 +40,10 @@ pub fn parse_angle(s: &str) -> Option<f64> {
         _ => return None,
     };
     if parts.len() > 1 {
+        // Degrees and minutes before the last part are whole numbers.
+        if parts[..parts.len() - 1].iter().any(|p| p.contains(['.', ','])) {
+            return None;
+        }
         // Minutes and seconds must be below 60.
         if parts[1..]
             .iter()
@@ -96,11 +106,17 @@ impl Side {
     }
 }
 
+/// How far apart two tapes' circles may miss and still be taken as meeting
+/// (on the line through the two known points): field tapes to a point on
+/// that line often come out a fraction of a millimetre short.
+pub const TAPE_TOLERANCE: f64 = 0.001;
+
 /// The point at distance `da` from `a` and `db` from `b`, on `side` of a→b.
-/// `None` when the circles do not meet (the tapes do not close).
+/// `None` when the circles miss each other by more than [`TAPE_TOLERANCE`]
+/// (the tapes do not close).
 pub fn trilaterate(a: Pt, da: f64, b: Pt, db: f64, side: Side) -> Option<Pt> {
     let d = a.dist(b);
-    if d == 0.0 || da < 0.0 || db < 0.0 || da + db < d || (da - db).abs() > d {
+    if d == 0.0 || da < 0.0 || db < 0.0 || da + db < d - TAPE_TOLERANCE || (da - db).abs() > d + TAPE_TOLERANCE {
         return None;
     }
     let x = (da * da - db * db + d * d) / (2.0 * d);
@@ -141,6 +157,20 @@ mod tests {
         assert_eq!(parse_angle("-10 30"), Some(-10.5));
         assert_eq!(parse_angle("10 75"), None);
         assert_eq!(parse_angle("abc"), None);
+        // Readings that could only be guessed at.
+        assert_eq!(parse_angle("10 -30"), None);
+        assert_eq!(parse_angle("10- 30"), None);
+        assert_eq!(parse_angle("10.5 30"), None);
+        assert_eq!(parse_angle("10,5 30"), None);
+        assert_eq!(parse_angle("--5"), None);
+        assert_eq!(parse_angle("- -5"), None);
+        assert_eq!(parse_angle("10-"), None);
+        assert_eq!(parse_angle("10--30"), None);
+        // Still fine.
+        assert_eq!(parse_angle("-5"), Some(-5.0));
+        assert_eq!(parse_angle("- 5"), Some(-5.0));
+        assert_eq!(parse_angle("10 30.5"), Some(10.0 + 30.5 / 60.0));
+        assert_eq!(parse_angle("123° 45' 36\""), parse_angle("123 45 36"));
     }
 
     #[test]
@@ -183,6 +213,13 @@ mod tests {
             Pt::new(4.0, -3.0)
         ));
         assert!(trilaterate(a, 3.0, b, 3.0, Side::Left).is_none(), "tapes too short");
+        // A point on the baseline whose tapes come out 0.02 mm short.
+        let p = trilaterate(a, 3.0, b, 4.99998, Side::Left).unwrap();
+        assert!(p.dist(Pt::new(3.0, 0.0)) < 1e-4, "{p:?}");
+        // Beyond the baseline's end, 0.5 mm long.
+        let p = trilaterate(a, 10.0005, b, 2.0, Side::Right).unwrap();
+        assert!(p.dist(Pt::new(10.0, 0.0)) < 1e-3, "{p:?}");
+        assert!(trilaterate(a, 3.0, b, 4.99, Side::Left).is_none(), "1 cm short");
         assert_eq!(Side::parse("kanan"), Some(Side::Right));
     }
 

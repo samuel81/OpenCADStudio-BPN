@@ -7,6 +7,26 @@
 use crate::geom::{BBox, Pt};
 use std::collections::HashMap;
 
+/// Boxes beyond this many metres from the origin, or with a non-finite
+/// corner, are not real map coordinates (bad data or a unit mix-up). They go
+/// in an overflow list instead of the grid, so they can neither flood it nor
+/// make a cell range overflow.
+const SANE: f64 = 1e10;
+
+/// Most cells one box may cover before it goes in the overflow list.
+const MAX_CELLS: i128 = 1_000_000;
+
+fn sane(b: &BBox) -> bool {
+    [b.min.x, b.min.y, b.max.x, b.max.y]
+        .iter()
+        .all(|v| v.is_finite() && v.abs() <= SANE)
+}
+
+/// Number of cells in an inclusive cell range, without overflow.
+fn span(x0: i64, y0: i64, x1: i64, y1: i64) -> i128 {
+    (x1 as i128 - x0 as i128 + 1).max(0) * (y1 as i128 - y0 as i128 + 1).max(0)
+}
+
 pub struct GridIndex {
     cell: f64,
     origin: Pt,
@@ -17,7 +37,7 @@ pub struct GridIndex {
 impl GridIndex {
     /// Index `boxes`; ids are their positions in the slice.
     pub fn new(boxes: &[BBox]) -> Self {
-        let valid: Vec<&BBox> = boxes.iter().filter(|b| !b.is_empty()).collect();
+        let valid: Vec<&BBox> = boxes.iter().filter(|b| !b.is_empty() && sane(b)).collect();
         let mut all = BBox::empty();
         for b in &valid {
             all.include(b.min);
@@ -45,7 +65,7 @@ impl GridIndex {
             }
             let (x0, y0, x1, y1) = idx.range(b);
             // A pathological giant box would flood the grid; cap its span.
-            if (x1 - x0 + 1) * (y1 - y0 + 1) > 1_000_000 {
+            if !sane(b) || span(x0, y0, x1, y1) > MAX_CELLS {
                 idx.cells.entry((i64::MIN, i64::MIN)).or_default().push(i);
                 continue;
             }
@@ -72,8 +92,7 @@ impl GridIndex {
     pub fn query(&self, q: &BBox) -> Vec<usize> {
         let mut out = Vec::new();
         let (x0, y0, x1, y1) = self.range(q);
-        let span = (x1 - x0 + 1).saturating_mul(y1 - y0 + 1);
-        if span > self.cells.len() as i64 {
+        if !sane(q) || span(x0, y0, x1, y1) > self.cells.len() as i128 {
             // A huge query: scanning the boxes is cheaper than the cells.
             for (i, b) in self.boxes.iter().enumerate() {
                 if !b.is_empty() && b.intersects(q) {
@@ -151,5 +170,52 @@ mod tests {
             }
         }
         assert_eq!(got, want);
+    }
+
+    #[test]
+    fn garbage_coordinates_neither_hang_nor_panic() {
+        let normal = |x: f64| BBox {
+            min: Pt::new(x, 817_000.0),
+            max: Pt::new(x + 20.0, 817_020.0),
+        };
+        let boxes = vec![
+            normal(236_000.0),
+            normal(236_020.0),
+            BBox {
+                min: Pt::new(236_000.0, 817_000.0),
+                max: Pt::new(1e20, 817_020.0),
+            },
+            BBox {
+                min: Pt::new(-1e300, -1e300),
+                max: Pt::new(1e300, 1e300),
+            },
+            BBox {
+                min: Pt::new(f64::NAN, 0.0),
+                max: Pt::new(f64::NAN, 1.0),
+            },
+            BBox {
+                min: Pt::new(f64::NEG_INFINITY, 0.0),
+                max: Pt::new(f64::INFINITY, 1.0),
+            },
+        ];
+        let idx = GridIndex::new(&boxes);
+        // The grid is laid out from the ordinary boxes alone.
+        assert_eq!(idx.cell, 20.0);
+        assert_eq!(idx.origin, Pt::new(236_000.0, 817_000.0));
+        let pairs = idx.candidate_pairs(0.05);
+        assert!(pairs.contains(&(0, 1)), "{pairs:?}");
+        assert!(pairs.contains(&(0, 2)), "{pairs:?}");
+        let q = BBox {
+            min: Pt::new(-1e300, -1e300),
+            max: Pt::new(1e300, 1e300),
+        };
+        let all = idx.query(&q);
+        assert!(all.contains(&0) && all.contains(&1) && all.contains(&2), "{all:?}");
+        let nan = BBox {
+            min: Pt::new(f64::NAN, f64::NAN),
+            max: Pt::new(f64::NAN, f64::NAN),
+        };
+        let _ = idx.query(&nan);
+        let _ = idx.query_point(Pt::new(236_010.0, 817_010.0));
     }
 }

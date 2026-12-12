@@ -250,10 +250,15 @@ impl Tm3Zone {
     }
 
     /// The zone whose 3° strip holds `lon`, if it falls in Indonesia's range.
-    /// A longitude on a zone edge goes to the eastern zone.
+    /// A longitude on a zone edge goes to the eastern zone. Zone 54.1 also
+    /// takes 141°E to 141.01°E, the strip of Papua up to the border meridian
+    /// that EPSG gives it.
     pub fn from_longitude(lon: f64) -> Option<Self> {
         if !lon.is_finite() {
             return None;
+        }
+        if (141.0..=141.01).contains(&lon) {
+            return Tm3Zone::new(54, 1);
         }
         let strip = ((lon + 180.0) / 3.0).floor() as i32; // 0 = 180°W–177°W
         let utm = strip / 2 + 1;
@@ -284,8 +289,10 @@ impl Tm3Zone {
 
     /// The EPSG code of `DGN95 / Indonesia TM-3 zone <self>`.
     pub fn epsg(&self) -> u32 {
-        let idx = (self.utm as u32 - 46) * 2 + self.half as u32 - 1; // 46.1 would be 0
-        23830 + idx - 1
+        // 46.2 is 23830; a zone built by hand outside 46.2–54.1 gets a code
+        // outside 23830–23845 instead of overflowing.
+        let idx = (i64::from(self.utm) - 46) * 2 + i64::from(self.half) - 2;
+        (23830 + idx).clamp(0, i64::from(u32::MAX)) as u32
     }
 
     /// The zone of an EPSG code in 23830–23845.
@@ -337,7 +344,8 @@ pub fn format_dms(value: f64, positive: char, negative: char, decimals: usize) -
         m as i64,
         s,
         hemi,
-        w = decimals + 3,
+        // Two digits for whole seconds, then the point and the decimals.
+        w = if decimals == 0 { 2 } else { decimals + 3 },
         p = decimals
     )
 }
@@ -414,6 +422,14 @@ mod tests {
             Tm3Zone::from_longitude(141.5).is_none(),
             "54.2 is not an Indonesian zone"
         );
+        // EPSG 23845 runs to the Merauke border meridian, 141.01°E.
+        assert_eq!(Tm3Zone::from_longitude(140.99).unwrap().to_string(), "54.1");
+        assert_eq!(Tm3Zone::from_longitude(141.0).unwrap().to_string(), "54.1");
+        assert_eq!(Tm3Zone::from_longitude(141.01).unwrap().to_string(), "54.1");
+        assert!(Tm3Zone::from_longitude(141.02).is_none());
+        // A zone built by hand outside the table gives a code, not a panic.
+        let odd = Tm3Zone { utm: 40, half: 1 };
+        assert!(odd.epsg() < 23830);
         for s in ["48.2", "48-2", "TM3 48.2", "tm-3 zone 48.2", "EPSG:23834", "48,2"] {
             assert_eq!(Tm3Zone::parse(s), Tm3Zone::new(48, 2), "{s}");
         }
@@ -459,5 +475,6 @@ mod tests {
         assert_eq!(format_dms(-6.175392, 'N', 'S', 2), "6°10'31.41\" S");
         assert_eq!(format_dms(106.5, 'E', 'W', 1), "106°30'00.0\" E");
         assert_eq!(format_dms(1.0 - 1e-9, 'N', 'S', 2), "1°00'00.00\" N");
+        assert_eq!(format_dms(106.5 + 5.0 / 3600.0, 'E', 'W', 0), "106°30'05\" E");
     }
 }

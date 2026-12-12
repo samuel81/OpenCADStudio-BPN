@@ -27,31 +27,58 @@ pub fn handle_id(h: Handle) -> u64 {
     u64::from(h)
 }
 
-/// The boundary of a 2D polyline, or `None` for anything else.
+/// How an entity's object coordinates (OCS) lie on the plan: `Some(false)`
+/// when its extrusion is +Z (OCS is the drawing's XY), `Some(true)` when it
+/// is -Z (as mirrored or some exported drawings have it: OCS x runs west, so
+/// x is mirrored and arcs turn the other way), `None` when it is tilted out
+/// of the plan, which no parcel or label is.
+pub fn ocs_mirrored(normal: Vector3) -> Option<bool> {
+    let len = (normal.x * normal.x + normal.y * normal.y + normal.z * normal.z).sqrt();
+    if !len.is_finite() || len <= 0.0 {
+        // A missing extrusion is read as the default, +Z.
+        return Some(false);
+    }
+    let (x, y, z) = (normal.x / len, normal.y / len, normal.z / len);
+    if x.abs() < 1e-9 && y.abs() < 1e-9 {
+        Some(z < 0.0)
+    } else {
+        None
+    }
+}
+
+/// Mirror a point between OCS and the plan for an entity with a -Z
+/// extrusion (its own inverse).
+fn mirror_x(mirrored: bool, p: Pt) -> Pt {
+    if mirrored {
+        Pt::new(-p.x, p.y)
+    } else {
+        p
+    }
+}
+
+/// The boundary of a 2D polyline, in drawing coordinates, or `None` for
+/// anything else (including a polyline tilted out of the plan).
 pub fn ring_of(e: &EntityType) -> Option<Ring> {
+    let ring = |m: bool, it: &mut dyn Iterator<Item = (f64, f64, f64)>, closed: bool| Ring {
+        vertices: it
+            .map(|(x, y, bulge)| Vertex {
+                p: mirror_x(m, Pt::new(x, y)),
+                bulge: if m { -bulge } else { bulge },
+            })
+            .collect(),
+        closed,
+    };
     match e {
-        EntityType::LwPolyline(p) => Some(Ring {
-            vertices: p
-                .vertices
-                .iter()
-                .map(|v| Vertex {
-                    p: Pt::new(v.location.x, v.location.y),
-                    bulge: v.bulge,
-                })
-                .collect(),
-            closed: p.is_closed,
-        }),
-        EntityType::Polyline2D(p) => Some(Ring {
-            vertices: p
-                .vertices
-                .iter()
-                .map(|v| Vertex {
-                    p: Pt::new(v.location.x, v.location.y),
-                    bulge: v.bulge,
-                })
-                .collect(),
-            closed: p.flags.is_closed(),
-        }),
+        EntityType::LwPolyline(p) => {
+            let m = ocs_mirrored(p.normal)?;
+            let mut it = p.vertices.iter().map(|v| (v.location.x, v.location.y, v.bulge));
+            Some(ring(m, &mut it, p.is_closed))
+        }
+        EntityType::Polyline2D(p) => {
+            let m = ocs_mirrored(p.normal)?;
+            let mut it = p.vertices.iter().map(|v| (v.location.x, v.location.y, v.bulge));
+            Some(ring(m, &mut it, p.flags.is_closed()))
+        }
         _ => None,
     }
 }
@@ -91,6 +118,9 @@ pub fn text_of(e: &EntityType) -> Option<(Pt, String)> {
                 (TextHorizontalAlignment::Center, Some(a)) => at(a, 0.0, vertical_offset(t.vertical_alignment, h)),
                 (TextHorizontalAlignment::Right, Some(a)) => at(a, -w / 2.0, vertical_offset(t.vertical_alignment, h)),
             };
+            // Worked out in the text's own coordinates; a -Z extrusion
+            // mirrors them onto the plan.
+            let p = mirror_x(ocs_mirrored(t.normal).unwrap_or(false), p);
             Some((p, t.value.clone()))
         }
         EntityType::MText(m) => {
@@ -121,14 +151,25 @@ pub fn text_of(e: &EntityType) -> Option<(Pt, String)> {
                 A::BottomCenter => (0.0, tall / 2.0),
                 A::BottomRight => (-w / 2.0, tall / 2.0),
             };
-            let r = match m.dwg_x_direction {
-                Some(d) if d.x != 0.0 || d.y != 0.0 => d.y.atan2(d.x),
-                _ => m.rotation,
+            // The saved direction is in drawing coordinates; the rotation
+            // is in the text's own, which a -Z extrusion mirrors. "Up" is
+            // the extrusion crossed with the text's direction.
+            let s = if ocs_mirrored(m.normal).unwrap_or(false) {
+                -1.0
+            } else {
+                1.0
             };
-            let (ux, uy) = (r.cos(), r.sin());
+            let (ux, uy) = match m.dwg_x_direction {
+                Some(d) if d.x != 0.0 || d.y != 0.0 => {
+                    let l = d.x.hypot(d.y);
+                    (d.x / l, d.y / l)
+                }
+                _ => (s * m.rotation.cos(), m.rotation.sin()),
+            };
+            let (vx, vy) = (-s * uy, s * ux);
             let p = m.insertion_point;
             Some((
-                Pt::new(p.x + du * ux - dv * uy, p.y + du * uy + dv * ux),
+                Pt::new(p.x + du * ux + dv * vx, p.y + du * uy + dv * vy),
                 m.value.clone(),
             ))
         }
@@ -335,16 +376,18 @@ pub fn polyline(layer: &str, pts: &[Pt], closed: bool) -> EntityType {
 }
 
 /// Remove the vertices not in `keep` and set the closed flag, keeping
-/// everything else about the polyline (handle, layer, widths, bulges).
+/// everything else about the polyline (handle, layer, widths). The bulges in
+/// `keep` are as [`ring_of`] reads them, in drawing coordinates.
 pub fn rebuild_polyline(e: &EntityType, keep: &[(usize, f64)], closed: bool) -> Option<EntityType> {
     match e {
         EntityType::LwPolyline(p) => {
+            let sign = if ocs_mirrored(p.normal)? { -1.0 } else { 1.0 };
             let mut q = p.clone();
             q.vertices = keep
                 .iter()
                 .map(|&(i, bulge)| {
                     let mut v = p.vertices[i];
-                    v.bulge = bulge;
+                    v.bulge = sign * bulge;
                     v
                 })
                 .collect();
@@ -352,12 +395,13 @@ pub fn rebuild_polyline(e: &EntityType, keep: &[(usize, f64)], closed: bool) -> 
             Some(EntityType::LwPolyline(q))
         }
         EntityType::Polyline2D(p) => {
+            let sign = if ocs_mirrored(p.normal)? { -1.0 } else { 1.0 };
             let mut q = p.clone();
             q.vertices = keep
                 .iter()
                 .map(|&(i, bulge)| {
                     let mut v = p.vertices[i].clone();
-                    v.bulge = bulge;
+                    v.bulge = sign * bulge;
                     v
                 })
                 .collect();
@@ -374,66 +418,114 @@ pub fn rebuild_polyline(e: &EntityType, keep: &[(usize, f64)], closed: bool) -> 
 }
 
 /// Apply `f` to every XY coordinate an entity is placed by. Returns `None`
-/// for entity kinds BPNREZONE does not move.
+/// for entity kinds BPNREZONE does not move, and for entities tilted out of
+/// the plan.
+///
+/// Circles and arcs keep meeting the polylines they were drawn against:
+/// their radius grows or shrinks with the grid scale at their centre (a
+/// point on one zone's central meridian moved to the next zone is about
+/// 1.4 mm in a metre larger). Text heights and block scales are annotation
+/// sizes and stay as they are.
 pub fn map_points(e: &EntityType, f: &dyn Fn(Pt) -> Pt) -> Option<EntityType> {
-    let v3 = |v: Vector3| {
+    // `f` works in drawing coordinates; entities with a -Z extrusion keep
+    // most of their points in mirrored object coordinates (OCS).
+    let g = |m: bool, p: Pt| mirror_x(m, f(mirror_x(m, p)));
+    let wcs = |v: Vector3| {
         let p = f(Pt::new(v.x, v.y));
         Vector3::new(p.x, p.y, v.z)
     };
-    // Re-aim an angle: map a 1 m step along it and measure the result.
-    let rot = |at: Vector3, angle: f64| {
+    let ocs = |m: bool, v: Vector3| {
+        let p = g(m, Pt::new(v.x, v.y));
+        Vector3::new(p.x, p.y, v.z)
+    };
+    // Re-aim an angle (in the same coordinates as `at`): map a 1 m step
+    // along it and measure the result.
+    let rot = |m: bool, at: Vector3, angle: f64| {
         let a = Pt::new(at.x, at.y);
         let b = Pt::new(at.x + angle.cos(), at.y + angle.sin());
-        let (fa, fb) = (f(a), f(b));
+        let (fa, fb) = (g(m, a), g(m, b));
         (fb.y - fa.y).atan2(fb.x - fa.x)
+    };
+    // How much a length grows at `at`: a metre across it, mapped.
+    let scale = |m: bool, at: Vector3| {
+        let (a, b) = (Pt::new(at.x - 0.5, at.y), Pt::new(at.x + 0.5, at.y));
+        let k = g(m, a).dist(g(m, b));
+        if k.is_finite() && k > 0.0 {
+            k
+        } else {
+            1.0
+        }
     };
     let mut out = e.clone();
     match &mut out {
-        EntityType::Point(p) => p.location = v3(p.location),
+        EntityType::Point(p) => p.location = wcs(p.location),
         EntityType::Line(l) => {
-            l.start = v3(l.start);
-            l.end = v3(l.end);
+            l.start = wcs(l.start);
+            l.end = wcs(l.end);
         }
-        EntityType::Circle(c) => c.center = v3(c.center),
+        EntityType::Circle(c) => {
+            let m = ocs_mirrored(c.normal)?;
+            c.radius *= scale(m, c.center);
+            c.center = ocs(m, c.center);
+        }
         EntityType::Arc(a) => {
+            let m = ocs_mirrored(a.normal)?;
             let c = a.center;
-            let s = rot(c, a.start_angle);
-            let en = rot(c, a.end_angle);
-            a.center = v3(c);
+            let s = rot(m, c, a.start_angle);
+            let en = rot(m, c, a.end_angle);
+            a.radius *= scale(m, c);
+            a.center = ocs(m, c);
             a.start_angle = s;
             a.end_angle = en;
         }
         EntityType::LwPolyline(p) => {
+            let m = ocs_mirrored(p.normal)?;
             for v in &mut p.vertices {
-                let q = f(Pt::new(v.location.x, v.location.y));
+                let q = g(m, Pt::new(v.location.x, v.location.y));
                 v.location = Vector2::new(q.x, q.y);
             }
         }
         EntityType::Polyline2D(p) => {
+            let m = ocs_mirrored(p.normal)?;
             for v in &mut p.vertices {
-                v.location = v3(v.location);
+                v.location = ocs(m, v.location);
             }
         }
         EntityType::Text(t) => {
-            t.rotation = rot(t.insertion_point, t.rotation);
-            t.insertion_point = v3(t.insertion_point);
-            t.alignment_point = t.alignment_point.map(v3);
+            let m = ocs_mirrored(t.normal)?;
+            t.rotation = rot(m, t.insertion_point, t.rotation);
+            t.insertion_point = ocs(m, t.insertion_point);
+            t.alignment_point = t.alignment_point.map(|v| ocs(m, v));
         }
-        EntityType::MText(m) => {
-            m.rotation = rot(m.insertion_point, m.rotation);
-            m.insertion_point = v3(m.insertion_point);
+        EntityType::MText(mt) => {
+            // The insertion point is in drawing coordinates, the rotation in
+            // the text's own.
+            let m = ocs_mirrored(mt.normal)?;
+            let ins = mt.insertion_point;
+            let at = mirror_x(m, Pt::new(ins.x, ins.y));
+            let r = match mt.dwg_x_direction {
+                // A saved direction is in drawing coordinates.
+                Some(d) if d.x != 0.0 || d.y != 0.0 => {
+                    mirror_x(m, Pt::new(d.x, d.y)).y.atan2(mirror_x(m, Pt::new(d.x, d.y)).x)
+                }
+                _ => mt.rotation,
+            };
+            mt.rotation = rot(m, Vector3::new(at.x, at.y, ins.z), r);
+            mt.insertion_point = wcs(ins);
             // The renderer prefers this saved direction over `rotation`.
-            m.dwg_x_direction = None;
+            mt.dwg_x_direction = None;
         }
         // A block reference moves by its insertion point and turns with the
         // grid; its definition is in block units and stays as it is.
         EntityType::Insert(i) => {
-            i.rotation = rot(i.insert_point, i.rotation);
-            i.insert_point = v3(i.insert_point);
+            let m = ocs_mirrored(i.normal)?;
+            i.rotation = rot(m, i.insert_point, i.rotation);
+            i.insert_point = ocs(m, i.insert_point);
             for a in &mut i.attributes {
-                a.rotation = rot(a.insertion_point, a.rotation);
-                a.insertion_point = v3(a.insertion_point);
-                a.alignment_point = v3(a.alignment_point);
+                let am = ocs_mirrored(a.normal).unwrap_or(m);
+                a.rotation = rot(am, a.insertion_point, a.rotation);
+                a.insertion_point = ocs(am, a.insertion_point);
+                a.alignment_point = ocs(am, a.alignment_point);
             }
         }
         _ => return None,
@@ -489,5 +581,122 @@ mod text_position_tests {
         m.attachment_point = AttachmentPoint::MiddleCenter;
         let (p, _) = text_of(&EntityType::MText(Box::new(m))).unwrap();
         assert_eq!(p, Pt::new(0.0, 0.0));
+    }
+}
+
+#[cfg(test)]
+mod extrusion_tests {
+    use super::*;
+    use ocs_plugin_api::host::acadrust::entities::Arc;
+
+    const DOWN: Vector3 = Vector3 {
+        x: 0.0,
+        y: 0.0,
+        z: -1.0,
+    };
+
+    /// A polyline drawn with a -Z extrusion: OCS x runs west, so its object
+    /// coordinates are the plan's with x negated, and its arcs turn the
+    /// other way.
+    fn mirrored_square() -> EntityType {
+        let mut p = LwPolyline::from_points(vec![
+            Vector2::new(-236_000.0, 817_000.0),
+            Vector2::new(-236_010.0, 817_000.0),
+            Vector2::new(-236_010.0, 817_010.0),
+            Vector2::new(-236_000.0, 817_010.0),
+        ]);
+        p.is_closed = true;
+        p.normal = DOWN;
+        p.vertices[0].bulge = 0.5;
+        EntityType::LwPolyline(p)
+    }
+
+    #[test]
+    fn a_mirrored_polyline_is_read_on_the_plan() {
+        let r = ring_of(&mirrored_square()).unwrap();
+        assert_eq!(r.vertices[0].p, Pt::new(236_000.0, 817_000.0));
+        assert_eq!(r.vertices[1].p, Pt::new(236_010.0, 817_000.0));
+        assert_eq!(r.vertices[0].bulge, -0.5);
+        // Tilted out of the plan: not a parcel.
+        let EntityType::LwPolyline(mut p) = mirrored_square() else {
+            unreachable!()
+        };
+        p.normal = Vector3::new(0.0, 0.6, 0.8);
+        assert!(ring_of(&EntityType::LwPolyline(p)).is_none());
+        // Cleaning writes bulges back in the polyline's own coordinates.
+        let e = rebuild_polyline(&mirrored_square(), &[(0, -0.5), (1, 0.0), (2, 0.0)], true).unwrap();
+        let EntityType::LwPolyline(q) = &e else { unreachable!() };
+        assert_eq!(q.vertices[0].bulge, 0.5);
+        assert_eq!(ring_of(&e).unwrap().vertices[0].bulge, -0.5);
+    }
+
+    #[test]
+    fn moving_a_mirrored_polyline_moves_it_on_the_plan() {
+        let shift = |p: Pt| Pt::new(p.x + 100.0, p.y + 50.0);
+        let moved = map_points(&mirrored_square(), &shift).unwrap();
+        let before = ring_of(&mirrored_square()).unwrap();
+        let after = ring_of(&moved).unwrap();
+        for (a, b) in before.vertices.iter().zip(&after.vertices) {
+            assert_eq!(shift(a.p), b.p);
+            assert_eq!(a.bulge, b.bulge);
+        }
+        let EntityType::LwPolyline(q) = &moved else {
+            unreachable!()
+        };
+        assert_eq!(q.vertices[0].location, Vector2::new(-236_100.0, 817_050.0));
+    }
+
+    #[test]
+    fn circles_and_arcs_follow_the_scale_and_the_extrusion() {
+        // A 0.1 % larger grid about the origin.
+        let grow = |p: Pt| Pt::new(p.x * 1.001, p.y * 1.001);
+        let c = EntityType::Circle(Circle::from_coords(1000.0, 2000.0, 0.0, 30.0));
+        let EntityType::Circle(m) = map_points(&c, &grow).unwrap() else {
+            unreachable!()
+        };
+        assert!((m.radius - 30.03).abs() < 1e-9, "{}", m.radius);
+        assert!((m.center.x - 1001.0).abs() < 1e-9 && (m.center.y - 2002.0).abs() < 1e-9);
+
+        // A mirrored arc: centre at plan (10, 0), from plan angle 180° (its
+        // own 0°) to plan angle 90° (its own 90°).
+        let mut a = Arc::new();
+        a.center = Vector3::new(-10.0, 0.0, 0.0);
+        a.radius = 5.0;
+        a.start_angle = 0.0;
+        a.end_angle = std::f64::consts::FRAC_PI_2;
+        a.normal = DOWN;
+        let shift = |p: Pt| Pt::new(p.x + 5.0, p.y);
+        let EntityType::Arc(m) = map_points(&EntityType::Arc(a.clone()), &shift).unwrap() else {
+            unreachable!()
+        };
+        assert!(
+            (m.center.x - -15.0).abs() < 1e-9 && m.center.y.abs() < 1e-9,
+            "{:?}",
+            m.center
+        );
+        assert!(m.start_angle.abs() < 1e-9, "{}", m.start_angle);
+        assert!(
+            (m.end_angle - std::f64::consts::FRAC_PI_2).abs() < 1e-9,
+            "{}",
+            m.end_angle
+        );
+        assert!((m.radius - 5.0).abs() < 1e-9);
+        // Tilted: left alone and reported by the caller.
+        a.normal = Vector3::new(1.0, 0.0, 0.0);
+        assert!(map_points(&EntityType::Arc(a), &shift).is_none());
+    }
+
+    #[test]
+    fn mirrored_text_is_found_on_the_plan() {
+        let mut t = Text::with_value("12", Vector3::new(-100.0, 200.0, 0.0)).with_height(1.0);
+        t.horizontal_alignment = TextHorizontalAlignment::Middle;
+        t.alignment_point = Some(Vector3::new(-100.0, 200.0, 0.0));
+        t.normal = DOWN;
+        let (p, _) = text_of(&EntityType::Text(t.clone())).unwrap();
+        assert_eq!(p, Pt::new(100.0, 200.0));
+        let shift = |p: Pt| Pt::new(p.x + 1.0, p.y);
+        let moved = map_points(&EntityType::Text(t), &shift).unwrap();
+        let (p, _) = text_of(&moved).unwrap();
+        assert!((p.x - 101.0).abs() < 1e-9 && (p.y - 200.0).abs() < 1e-9, "{p:?}");
     }
 }

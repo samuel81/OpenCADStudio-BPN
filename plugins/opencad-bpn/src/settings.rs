@@ -43,7 +43,7 @@ impl Default for Settings {
             decimals: 2,
             decimal_comma: true,
             gap_tol: 0.05,
-            eps: 0.0005,
+            eps: bpn_core::topology::DEFAULT_EPS,
             nib_prefix: String::new(),
             nib_width: 5,
             label_latlon: false,
@@ -59,11 +59,8 @@ pub const KEYS: &[(&str, &str)] = &[
     ("DECIMALS", "decimals for distances and areas (default 2)"),
     ("DECIMAL_COMMA", "ON writes 12,34; OFF writes 12.34 (default ON)"),
     ("GAP_TOL", "gap/sliver tolerance in metres (default 0.05)"),
-    ("EPS", "coincidence tolerance in metres (default 0.0005)"),
-    (
-        "NIB_PREFIX",
-        "area code digits that start every new NIB (NONE clears it)",
-    ),
+    ("EPS", "coincidence tolerance in metres (default 0.002)"),
+    ("NIB_PREFIX", "area code digits that start every new NIB (NONE clears it)"),
     ("NIB_WIDTH", "digits in the NIB running number (default 5)"),
     ("LABEL_LATLON", "ON adds latitude/longitude to BPNLABEL (default OFF)"),
 ];
@@ -125,7 +122,7 @@ impl Settings {
             "EPS" => {
                 let v = parse_num(value)
                     .filter(|v| *v > 0.0 && *v < 0.1)
-                    .ok_or("EPS needs a small number of metres, e.g. 0.0005")?;
+                    .ok_or("EPS needs a small number of metres, e.g. 0.002")?;
                 self.eps = v;
                 Ok(format!("Coincidence tolerance {v} m"))
             }
