@@ -1,0 +1,14 @@
+[package]
+name = "bpn_core"
+version = "0.1.0"
+edition = "2021"
+description = "Pure-Rust land-parcel engine for the BPN plugin: TM-3 / DGN-95 projection, parcel geometry, topology checks, NIB tools, survey reduction and coordinate import. No dependencies, no I/O, no host types."
+license = "GPL-3.0-only"
+
+[dependencies]
+
+[dev-dependencies]
+
+[[bench]]
+name = "topology"
+harness = false

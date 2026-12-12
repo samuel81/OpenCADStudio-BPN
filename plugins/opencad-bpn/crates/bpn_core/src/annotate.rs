@@ -1,0 +1,278 @@
+//! Parcel annotation: side lengths along each boundary, corner numbers, a
+//! coordinate table, and the area label.
+//!
+//! Everything returns plain placements (position, rotation, text), and the
+//! plugin turns them into TEXT entities. Rotations are kept readable: text is
+//! never upside down, whatever the direction the boundary was drawn in.
+
+use crate::geom::{interior_point, polygon_signed_area, segment_length, Pt, Ring};
+use std::f64::consts::PI;
+
+/// A piece of text to place.
+#[derive(Debug, Clone, PartialEq)]
+pub struct Placement {
+    /// Middle-centre of the text.
+    pub at: Pt,
+    /// Rotation in radians, counter-clockwise from +X.
+    pub rotation: f64,
+    pub text: String,
+}
+
+/// Fold a direction into (-90°, 90°] so text along it reads left to right.
+pub fn readable_angle(mut a: f64) -> f64 {
+    while a <= -PI / 2.0 + 1e-12 {
+        a += PI;
+    }
+    while a > PI / 2.0 + 1e-12 {
+        a -= PI;
+    }
+    a
+}
+
+/// Format a distance in metres with `decimals` places and a decimal comma
+/// when `comma` is set (the Indonesian convention).
+pub fn format_metres(v: f64, decimals: usize, comma: bool) -> String {
+    let s = format!("{:.*}", decimals, v);
+    if comma {
+        s.replace('.', ",")
+    } else {
+        s
+    }
+}
+
+/// Side-length labels: one per boundary segment, centred on it, parallel to
+/// it, and pushed `offset` outside the parcel (inside when `offset` < 0).
+pub fn side_labels(ring: &Ring, offset: f64, decimals: usize, comma: bool) -> Vec<Placement> {
+    let ccw = ring.signed_area() >= 0.0;
+    ring.segments()
+        .filter(|(a, b, _)| a.dist(*b) > 1e-9)
+        .map(|(a, b, bulge)| {
+            let d = b.sub(a);
+            let len = d.len();
+            let dir = d.scale(1.0 / len);
+            // Outward normal: right of travel for a CCW ring, left for CW.
+            let out = if ccw {
+                Pt::new(dir.y, -dir.x)
+            } else {
+                Pt::new(-dir.y, dir.x)
+            };
+            let mut mid = a.lerp(b, 0.5);
+            if bulge != 0.0 {
+                // The arc's midpoint: the sagitta is bulge × chord / 2, and a
+                // positive (counter-clockwise) bulge swings right of travel.
+                let right = Pt::new(dir.y, -dir.x);
+                mid = mid.add(right.scale(bulge * len / 2.0));
+            }
+            Placement {
+                at: mid.add(out.scale(offset)),
+                rotation: readable_angle(dir.y.atan2(dir.x)),
+                text: format_metres(segment_length(a, b, bulge), decimals, comma),
+            }
+        })
+        .collect()
+}
+
+/// Corner order for numbering: clockwise, starting from the northernmost
+/// corner (westernmost on a tie). Returns indices into `ring.vertices`.
+pub fn corner_order(ring: &Ring) -> Vec<usize> {
+    let n = ring.vertices.len();
+    if n == 0 {
+        return Vec::new();
+    }
+    let start = (0..n)
+        .max_by(|&i, &j| {
+            let (a, b) = (ring.vertices[i].p, ring.vertices[j].p);
+            a.y.total_cmp(&b.y).then(b.x.total_cmp(&a.x))
+        })
+        .unwrap();
+    let cw = ring.signed_area() < 0.0;
+    (0..n)
+        .map(|k| if cw { (start + k) % n } else { (start + n - k) % n })
+        .collect()
+}
+
+/// Corner numbers, placed `offset` outside each corner along the bisector.
+pub fn corner_labels(ring: &Ring, first_number: u32, offset: f64) -> Vec<Placement> {
+    let pts = ring.points();
+    let n = pts.len();
+    if n < 3 {
+        return Vec::new();
+    }
+    let ccw = polygon_signed_area(&pts) >= 0.0;
+    corner_order(ring)
+        .into_iter()
+        .enumerate()
+        .map(|(k, i)| {
+            let p = pts[i];
+            let prev = pts[(i + n - 1) % n];
+            let next = pts[(i + 1) % n];
+            let u = p.sub(prev);
+            let v = next.sub(p);
+            let un = u.scale(1.0 / u.len().max(1e-12));
+            let vn = v.scale(1.0 / v.len().max(1e-12));
+            // Outward normals of the two sides; their sum is the bisector.
+            let on = |d: Pt| {
+                if ccw {
+                    Pt::new(d.y, -d.x)
+                } else {
+                    Pt::new(-d.y, d.x)
+                }
+            };
+            let mut b = on(un).add(on(vn));
+            if b.len() < 1e-9 {
+                b = on(un);
+            }
+            let b = b.scale(1.0 / b.len());
+            Placement {
+                at: p.add(b.scale(offset)),
+                rotation: 0.0,
+                text: (first_number + k as u32).to_string(),
+            }
+        })
+        .collect()
+}
+
+/// One row of a coordinate table.
+#[derive(Debug, Clone, PartialEq)]
+pub struct CoordRow {
+    pub number: u32,
+    pub x: f64,
+    pub y: f64,
+    /// Length of the side from this corner to the next one in the table.
+    pub side: f64,
+}
+
+/// The coordinate table of a parcel, in [`corner_order`].
+pub fn coordinate_rows(ring: &Ring, first_number: u32) -> Vec<CoordRow> {
+    let order = corner_order(ring);
+    let n = order.len();
+    order
+        .iter()
+        .enumerate()
+        .map(|(k, &i)| {
+            let p = ring.vertices[i].p;
+            let q = ring.vertices[order[(k + 1) % n]].p;
+            CoordRow {
+                number: first_number + k as u32,
+                x: p.x,
+                y: p.y,
+                side: p.dist(q),
+            }
+        })
+        .collect()
+}
+
+/// Text lines of a coordinate table, laid out from `top_left` downward,
+/// with columns No | X (Easting) | Y (Northing) | Jarak.
+pub fn coordinate_table(
+    rows: &[CoordRow],
+    top_left: Pt,
+    text_height: f64,
+    decimals: usize,
+    comma: bool,
+) -> Vec<Placement> {
+    let row_h = text_height * 1.8;
+    let cols = [0.0, 4.0, 20.0, 36.0].map(|c| c * text_height);
+    let header = ["No", "X (Timur)", "Y (Utara)", "Jarak (m)"];
+    let mut out = Vec::new();
+    let left = |col: usize, row: usize, text: String| Placement {
+        at: Pt::new(top_left.x + cols[col], top_left.y - row_h * (row as f64 + 0.5)),
+        rotation: 0.0,
+        text,
+    };
+    for (c, h) in header.iter().enumerate() {
+        out.push(left(c, 0, h.to_string()));
+    }
+    for (r, row) in rows.iter().enumerate() {
+        out.push(left(0, r + 1, row.number.to_string()));
+        out.push(left(1, r + 1, format_metres(row.x, 3, comma)));
+        out.push(left(2, r + 1, format_metres(row.y, 3, comma)));
+        out.push(left(3, r + 1, format_metres(row.side, decimals, comma)));
+    }
+    out
+}
+
+/// The area label (`L = 1.234 m²`) at a point well inside the parcel.
+pub fn area_label(ring: &Ring, decimals: usize, comma: bool, sagitta: f64) -> Option<Placement> {
+    let pts = ring.densify(sagitta);
+    let at = interior_point(&pts)?;
+    Some(Placement {
+        at,
+        rotation: 0.0,
+        text: format!("L = {} m²", format_metres(ring.area(), decimals, comma)),
+    })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn rect(cw: bool) -> Ring {
+        let mut pts = vec![
+            Pt::new(0.0, 0.0),
+            Pt::new(10.0, 0.0),
+            Pt::new(10.0, 20.0),
+            Pt::new(0.0, 20.0),
+        ];
+        if cw {
+            pts.reverse();
+        }
+        Ring::from_points(&pts, true)
+    }
+
+    #[test]
+    fn side_labels_sit_outside_and_read_upright() {
+        for cw in [false, true] {
+            let labels = side_labels(&rect(cw), 0.5, 2, false);
+            assert_eq!(labels.len(), 4);
+            for l in &labels {
+                let inside = l.at.x > 0.0 && l.at.x < 10.0 && l.at.y > 0.0 && l.at.y < 20.0;
+                assert!(!inside, "{l:?}");
+                assert!(l.rotation > -PI / 2.0 && l.rotation <= PI / 2.0 + 1e-9);
+            }
+            let texts: Vec<_> = labels.iter().map(|l| l.text.as_str()).collect();
+            assert_eq!(texts.iter().filter(|t| **t == "10.00").count(), 2);
+            assert_eq!(texts.iter().filter(|t| **t == "20.00").count(), 2);
+        }
+        assert_eq!(side_labels(&rect(false), 0.5, 2, true)[0].text, "10,00");
+    }
+
+    #[test]
+    fn corners_number_clockwise_from_the_north_west() {
+        for cw in [false, true] {
+            let ring = rect(cw);
+            let rows = coordinate_rows(&ring, 1);
+            let xy: Vec<_> = rows.iter().map(|r| (r.x, r.y)).collect();
+            assert_eq!(xy, vec![(0.0, 20.0), (10.0, 20.0), (10.0, 0.0), (0.0, 0.0)], "cw={cw}");
+            assert_eq!(rows[0].side, 10.0);
+            assert_eq!(rows[1].side, 20.0);
+            let labels = corner_labels(&ring, 1, 1.0);
+            assert_eq!(labels[0].text, "1");
+            assert!(labels[0].at.x < 0.0 && labels[0].at.y > 20.0, "outside the NW corner");
+        }
+    }
+
+    #[test]
+    fn area_label_text() {
+        let l = area_label(&rect(false), 2, true, 0.01).unwrap();
+        assert_eq!(l.text, "L = 200,00 m²");
+        assert_eq!(l.at, Pt::new(5.0, 10.0));
+    }
+
+    #[test]
+    fn table_layout() {
+        let rows = coordinate_rows(&rect(false), 1);
+        let t = coordinate_table(&rows, Pt::new(0.0, 0.0), 1.0, 2, false);
+        assert_eq!(t.len(), 4 + 4 * 4);
+        assert_eq!(t[4].text, "1");
+        assert_eq!(t[5].text, "0.000");
+        assert_eq!(t[6].text, "20.000");
+    }
+
+    #[test]
+    fn readable() {
+        assert!((readable_angle(PI) - 0.0).abs() < 1e-12);
+        assert!((readable_angle(-PI / 2.0) - PI / 2.0).abs() < 1e-12);
+        assert!((readable_angle(3.0 * PI / 4.0) + PI / 4.0).abs() < 1e-12);
+    }
+}

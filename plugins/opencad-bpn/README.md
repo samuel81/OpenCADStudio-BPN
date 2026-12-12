@@ -1,0 +1,140 @@
+# BPN Bidang Tanah — OpenCADStudio plugin
+
+Land-parcel (bidang tanah) drafting for ATR/BPN work, written from scratch in
+Rust, with a classic AutoCAD look for 2D drawing.
+
+It covers the parts of a GeoKKP-style workflow that are pure geometry: TM-3
+zones, topology checks and cleanup, NIB numbering, parcel annotation, survey
+plotting, point import and basemaps. It does not contain, call or imitate any
+GeoKKP code, menus, `.fas`/`.dll` files, or KKP Web services.
+
+## Commands
+
+Type `BPNHELP` for the list in the app. Commands work on the **selected**
+polylines, or on every polyline on the parcel layer (`BPN_BIDANG`) when
+nothing is selected. Arguments can follow the command; without them you are
+prompted.
+
+| Command | What it does |
+|---|---|
+| `BPNCLASSIC [BLACK]` | Classic AutoCAD look: menu bar and toolbars (no ribbon), dark model space, full-screen crosshair, no dynamic input, snaps END MID CEN NODE INT PERP, decimal metres to 3 places, angles in d°m's". `WSCURRENT RIBBON` brings the ribbon back. |
+| `BPNZONE [zone\|LIST]` | Sets the drawing's TM-3 zone (46.2 … 54.1), stores it in the drawing and sets its geolocation (EPSG 23830–23845). |
+| `BPNSET [key value]` | Shows or changes settings: `TEXT_HEIGHT`, `DECIMALS`, `DECIMAL_COMMA`, `GAP_TOL`, `EPS`, `NIB_PREFIX`, `NIB_WIDTH`, `LABEL_LATLON`, `ZONE`. Settings are saved in the drawing. |
+| `BPNLAYERS [file.csv]` | Creates the BPN layers. A CSV (`examples/layers-template.csv`) renames them to your office standard. |
+| `BPNIMPORT [order] file` | Imports survey points from CSV/TXT: comma, semicolon, tab or space separated, decimal comma or point, optional header; orders `AUTO`, `PENZD`, `PNEZD`, `ENZ`, `NEZ`. Warns about lat/long or out-of-range coordinates. |
+| `BPNBASEMAP file` | Attaches a GeoTIFF (or JPG/PNG with a world file) on `BPN_PETA_DASAR`, georeferenced, after checking that its EPSG matches the drawing's zone. ECW/JP2/SID are converted with your own GDAL (see below). |
+| `BPNGEO lat lon [name]` | Places a point from latitude/longitude (decimal or DMS, `S`/`W` or minus for south/west) and reports grid scale and convergence. |
+| `BPNLABEL` | Click points to label X/Y (and lat/long with `BPNSET LABEL_LATLON ON`). |
+| `BPNREZONE zone` | With a selection: converts those entities **from** that zone into the drawing's zone (data from a neighbouring zone). With nothing selected: converts the whole drawing **to** that zone. |
+| `BPNPOLAR` | Plots points from a station and backsight (or azimuths): `angle distance [name]`. |
+| `BPNORTHO` | Plots points from a baseline: `chainage offset [name]`, offset positive to the right. |
+| `BPNTRI` | Plots points from two known points: `distA distB [L\|R] [name]`. |
+| `BPNCHECK` | Topology check: open boundaries, self-crossings, duplicate vertices and parcels, overlaps, gaps/slivers, parcels with no or several NIBs, NIBs outside any parcel, duplicate NIBs. Problems are circled on `BPN_ERROR` (not plotted) and the faulty parcels are selected. |
+| `BPNCLEAN` | Closes nearly closed parcels (gap ≤ `GAP_TOL`), removes duplicate vertices, duplicate parcels and empty texts. Overlaps and gaps are left for you to decide. |
+| `BPNCLEARERR` | Removes the `BPNCHECK` markers. |
+| `BPNCENTROID` | One centroid point inside each parcel (re-running replaces them). |
+| `BPNNIB [prefix [width]]` | Gives a NIB to each parcel that has none, continuing after the highest number in use, north to south then west to east; reports duplicates. |
+| `BPNAREA` | Lists area and perimeter per parcel, with totals in m² and ha. |
+| `BPNLUAS` | Writes `L = 200,00 m²` inside each parcel. |
+| `BPNDIM` | Writes side lengths along each boundary, outside the parcel and upright. |
+| `BPNNOTITIK` | Numbers corners clockwise from the northernmost corner and marks each corner once. |
+| `BPNTABEL` | Places the coordinate table (No, X, Y, side length) of the selected parcel. |
+
+### Quick start
+
+```
+BPNCLASSIC
+BPNZONE 48.2
+BPNLAYERS
+BPNIMPORT C:\Ukur\titik.csv
+(draw the parcels with PLINE on BPN_BIDANG, snapping to the points)
+BPNCHECK
+BPNCLEAN
+BPNNIB 3171010001 5
+BPNLUAS
+BPNDIM
+BPNNOTITIK
+```
+
+## Speed
+
+The geometry runs natively, uses a spatial grid so only neighbouring parcels
+are compared, and spreads large checks over every core. `cargo bench` on a
+4-core machine (release build) checks 2,500 parcels in about 11 ms, 10,000 in
+about 45 ms and 40,000 in about 176 ms. Reading the parcels from the drawing
+uses the host's zero-copy document view and batched entity reads.
+
+## Build and install
+
+Build with the **same Rust toolchain as your OpenCADStudio build**; the host
+refuses plugins built with a different compiler or CAD codec.
+
+```sh
+# from the repository root
+bash plugins/opencad-bpn/tools/stage.sh dist/plugins --install
+```
+
+That builds a release library, writes `plugin.toml` with your compiler and
+codec versions, stages `dist/plugins/com.opencadstudio.bpn/`, and copies it
+into the user plugins folder (`%APPDATA%\OpenCADStudio\plugins` on Windows,
+`~/Library/Application Support/OpenCADStudio/plugins` on macOS,
+`~/.config/OpenCADStudio/plugins` on Linux; `OCS_PLUGINS_DIR` overrides it).
+On Windows run it from Git Bash. Restart OpenCADStudio and type `BPNHELP`.
+
+Tests and benchmark:
+
+```sh
+cd plugins/opencad-bpn
+cargo test --workspace     # geometry, settings and commands against an in-memory drawing
+cargo bench -p bpn_core    # topology check timing
+```
+
+`crates/bpn_core` has no dependencies at all, so its tests build in seconds.
+
+## ECW, JPEG 2000 and MrSID basemaps
+
+OpenCADStudio reads GeoTIFF but not ECW. The ECW decoder (Hexagon's ECW SDK)
+has licence terms that do not fit a GPL-3.0 project, so nothing ECW-related
+ships with this plugin. Two ways to use ECW imagery:
+
+1. Install GDAL with its ECW driver yourself (QGIS and OSGeo4W builds include
+   it). `BPNBASEMAP file.ecw` then finds `gdal_translate` on your `PATH`,
+   converts the file once to a tiled, compressed GeoTIFF next to it
+   (`file_bpn.tif`) and attaches that.
+2. Convert it yourself and attach the result:
+   `gdal_translate -of GTiff -co TILED=YES -co COMPRESS=DEFLATE in.ecw out.tif`
+   (or Export → Raster in QGIS or Global Mapper), then `BPNBASEMAP out.tif`.
+
+If an image is in another TM-3 zone or another CRS, `BPNBASEMAP` says so and
+prints the `gdalwarp` command that reprojects it.
+
+## Assumptions to confirm
+
+These are reasonable defaults, not official BPN rules. Each can be changed
+without code where noted.
+
+- **Layer names** (`BPN_BIDANG`, `BPN_NIB`, …) are placeholders, not the
+  GeoKKP standard. Rename them with `BPNLAYERS your.csv`.
+- **NIB layout**: an area-code prefix followed by a zero-padded running number
+  (default 5 digits), continuing after the highest number in use, numbered
+  north to south then west to east. Set with `BPNNIB prefix width`.
+- **Corner numbering**: clockwise from the northernmost (then westernmost)
+  corner, starting at 1 for each parcel.
+- **Tolerances**: points within 0.5 mm are the same point; a corner within
+  5 cm of a neighbour's boundary but not on it is a gap/sliver; parcels under
+  0.01 m² are degenerate. Change with `BPNSET EPS` / `BPNSET GAP_TOL`.
+- **Number format**: decimal comma and 2 decimals for lengths and areas,
+  3 decimals for coordinates (`BPNSET DECIMAL_COMMA OFF`, `BPNSET DECIMALS`).
+- **TM-3 parameters**: WGS84 ellipsoid, k0 0.9999, false easting 200,000 m,
+  false northing 1,500,000 m, zones 46.2–54.1 (EPSG 23830–23845), checked
+  against PROJ to 0.1 mm.
+
+## Not in this version
+
+- Surat Ukur / PBT sheet layouts and title blocks at 1:250 – 1:10,000.
+- BPN linetypes (`bpn.lin`), boundary-mark blocks and title blocks: these
+  should come from your office's own files.
+- Any link to KKP Web or the BPN basemap services. That needs an official
+  API and your own authorised access; the plugin does not log in to or call
+  BPN servers.
+- A GeoKKP-style menu; commands are on the BPN ribbon tab and the command line.
