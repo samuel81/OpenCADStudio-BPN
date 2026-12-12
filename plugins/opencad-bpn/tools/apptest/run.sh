@@ -133,4 +133,65 @@ run rezone "$W/out/before_rezone.dxf"
 run table "$W/bpn_test.dxf"
 grep -q "Loaded plugin: BPN" "$W/check.log" || { echo "FAIL: the plugin did not load"; exit 1; }
 
+
+# 7. Shapefiles made by GDAL: in, out again, refusals, points, lines
+mkdir -p "$W/shp"
+python3 "$here/make_shp.py" "$W/shp" >/dev/null
+shp_round() { # name source [first line]
+  {
+    echo "${3:-BPNZONE 48.2}"
+    echo "BPNSHPIN $2"
+    echo "BPNSHPOUT $W/out/$1_back.shp"
+    save "$1"
+  } >"$W/$1.scr"
+  run "$1" "$W/shp/blank.dxf"
+}
+for v in p482 p491 p4326 putm pnoprj; do shp_round "$v" "$W/shp/$v.shp"; done
+shp_round latin1 "\"$W/shp/persil latin1.shp\""
+shp_round auto "$W/shp/p491.shp" "BPNSET"
+{
+  echo "BPNZONE 48.2"
+  echo "BPNSHPIN $W/shp/p482.shp"
+  echo "BPNSHPOUT $W/out/again.shp"
+  echo "BPNSHPOUT $W/out/again.shp"
+  echo "BPNSHPOUT REPLACE $W/out/again.shp"
+  echo "BPNSHPIN $W/shp/pts.shp"
+  echo "BPNSHPOUT TITIK $W/out/pts_back.shp"
+  echo "BPNSHPIN $W/shp/lines.shp"
+  echo "BPNSHPIN $W/shp/missing.shp"
+  echo "BPNSHPIN $W/shp/src.geojson"
+  save shpmix
+} >"$W/shpmix.scr"
+run shpmix "$W/shp/blank.dxf"
+
+# 8. AutoCAD keys and aliases: list, apply, then a fresh start that uses them
+cfgdir="$W/cfg/OpenCADStudio"
+[[ -f $cfgdir/ocad.pgp && -f $cfgdir/settings.json ]] || { echo "FAIL: the host wrote no ocad.pgp/settings.json"; exit 1; }
+cp "$cfgdir/ocad.pgp" "$W/ocad.pgp.before"
+cp "$cfgdir/settings.json" "$W/settings.json.before"
+{ echo "BPNKEYS"; echo "BPNKEYS APPLY"; echo "BPNKEYS"; save keys; } >"$W/keys.scr"
+run keys "$W/shp/blank.dxf"
+cp "$cfgdir/ocad.pgp" "$W/ocad.pgp.applied"
+cp "$cfgdir/settings.json" "$W/settings.json.applied"
+# -LA and 3P are aliases only BPNKEYS adds; they work after the restart.
+cat >"$W/aliases.scr" <<SCR
+-LA
+M
+ALIASTEST
+
+3P
+236000,817000,0
+236010,817000,1
+236010,817010,2
+
+$(save aliases)
+SCR
+run aliases "$W/shp/blank.dxf"
+cp "$cfgdir/ocad.pgp" "$W/ocad.pgp.restarted"
+{ echo "BPNKEYS REMOVE"; save keys_removed; } >"$W/keys_removed.scr"
+run keys_removed "$W/shp/blank.dxf"
+cp "$cfgdir/ocad.pgp" "$W/ocad.pgp.removed"
+cp "$cfgdir/settings.json" "$W/settings.json.removed"
+
 python3 "$here/check.py" "$W"
+python3 "$here/check_shp.py" "$W"

@@ -21,10 +21,13 @@ are never changed.
 | Command | What it does |
 |---|---|
 | `BPNCLASSIC [BLACK]` | Classic AutoCAD look: menu bar and toolbars (no ribbon), dark model space, full-screen crosshair, no dynamic input, snaps END MID CEN NODE INT PERP, decimal metres to 3 places, angles in d°m's". `WSCURRENT RIBBON` brings the ribbon back. |
+| `BPNKEYS [APPLY [ALL]\|REMOVE]` | AutoCAD's keyboard. `BPNKEYS` lists which AutoCAD Ctrl/F keys and command aliases are already set. `APPLY` sets the free Ctrl keys through OpenCADStudio's own shortcut table and adds the missing aliases to its `ocad.pgp`; keys bound to something else are kept unless you say `APPLY ALL`. `REMOVE` takes back exactly what it added. See [AutoCAD keys and aliases](#autocad-keys-and-aliases). |
 | `BPNZONE [zone\|LIST]` | Sets the drawing's TM-3 zone (46.2 … 54.1), stores it in the drawing and sets its geolocation (EPSG 23830–23845). |
 | `BPNSET [key value]` | Shows or changes settings: `TEXT_HEIGHT`, `DECIMALS`, `DECIMAL_COMMA`, `GAP_TOL`, `EPS`, `NIB_PREFIX`, `NIB_WIDTH`, `LABEL_LATLON`, `ZONE`. Settings are saved in the drawing. |
 | `BPNLAYERS [file.csv]` | Creates the BPN layers. A CSV (`examples/layers-template.csv`) renames them to your office standard. |
 | `BPNIMPORT [order] file` | Imports survey points from CSV/TXT: comma, semicolon, tab or space separated, decimal comma or point, optional header; orders `AUTO`, `PENZD`, `PNEZD`, `ENZ`, `NEZ`. The separator is read from the first lines of the file; in a comma-separated file decimals must be points, otherwise `12,50` and `12.50` both work. Warns about lat/long or out-of-range coordinates. |
+| `BPNSHPIN file.shp [LAYER name]` | Imports a shapefile. Polygons become closed polylines on `BPN_BIDANG` with their NIB written inside (holes as their own closed polylines, each part of a multi-part polygon as its own parcel); points become survey points with their names; lines become polylines on `SHP_<name>`. The `.prj` is read and the shapes are converted into the drawing's zone from another TM-3 zone, UTM or another Transverse Mercator grid, or latitude/longitude (WGS84/DGN95/SRGI). With no zone set, the zone is taken from the file. Every attribute is kept on its shape (XDATA `BPN_SHP`). Text is read as the `.cpg` says (UTF-8 or Windows-1252). Other datums are refused with the `ogr2ogr` command that converts them. |
+| `BPNSHPOUT [TITIK] [REPLACE] file` | Exports the parcels (selected, or all on the parcel layer) as polygons with `NIB`, `LUAS` (area, holes taken out), `KELILING` (perimeter) and every attribute they came in with, plus the `.shx`, `.dbf`, a `.cpg` (UTF-8) and a `.prj` for the drawing's TM-3 zone. Holes go back inside their parcel. Arcs are written as chords within 1 mm. `TITIK` exports the survey points instead (PointZ with `NAMA`, `X`, `Y`, `Z`). An existing file is not overwritten unless you add `REPLACE`. |
 | `BPNBASEMAP file` | Attaches a picture on `BPN_PETA_DASAR`, placed by its own coordinates, without changing the current layer. Placement comes from the GeoTIFF tags (including PixelIsPoint) or from a world file (`.tfw`, `.jgw`, `.pgw`, `.wld` …, rotation included). It refuses, and attaches nothing, when the picture is in another TM-3 zone, in latitude/longitude, or has no georeference; it prints the `gdalwarp` command that fixes it. ECW/JP2/SID are converted with your own GDAL (see below). |
 | `BPNGEO lat lon [name]` | Places a point from latitude/longitude (decimal or DMS, `S`/`W` or minus for south/west) and reports grid scale and convergence. |
 | `BPNLABEL` | Click points to label X/Y (and lat/long with `BPNSET LABEL_LATLON ON`). |
@@ -110,12 +113,68 @@ It builds and stages the plugin into a private plugins folder (your own is
 not touched), draws a test map with 14 parcels (a clean block, a repeated
 closing vertex, shared arcs, an overlap, a 3 cm gap, an underlined MTEXT NIB,
 a parcel with no NIB, a block and a paper-space polyline), makes test
-pictures with GDAL, runs six command scripts and prints `PASS` or `FAIL`.
+pictures with GDAL, runs the command scripts and prints `PASS` or `FAIL`.
 It checks that `BPNCHECK` finds exactly the planted problems; that areas,
 perimeters, side lengths, centroids and corner numbers match shapely; that
 survey points land exactly; that lat/long and `BPNREZONE` match PROJ to the
 millimetre; that every picture sits where GDAL puts it and wrong ones are
 refused; and that the coordinate label and table are right.
+
+It then makes shapefiles with GDAL's `ogr2ogr` (TM-3 48.2 and 49.1,
+latitude/longitude, UTM 48S, Latin-1, no `.prj`, points with heights, lines),
+imports each with `BPNSHPIN`, exports it again with `BPNSHPOUT`, and checks
+with GDAL, PROJ and shapely that every parcel, hole and attribute comes back
+in place, that `LUAS` and `KELILING` are right and that the `.prj` is the
+zone's. Last, it runs `BPNKEYS APPLY`, starts OpenCADStudio again and uses two
+of the new aliases, then `BPNKEYS REMOVE`, and checks the shortcut and alias
+files at each step.
+
+## Shapefiles
+
+`BPNSHPIN` and `BPNSHPOUT` read and write the shapefile format themselves
+(no GDAL needed); `crates/bpn_core/src/shp.rs` is written from ESRI's
+published description. A shapefile that goes in and comes out again keeps its
+fields and values, its holes, and its coordinates to well under 0.1 mm. Two
+things to know:
+
+- `BPNCHECK` sees an imported hole as a parcel inside a parcel and reports it.
+  That is right for BPN parcels, which have no holes; keep or remove it as the
+  case needs.
+- Text fields hold at most 254 bytes and numbers at most 19 digits, as in
+  every `.dbf`; trailing spaces are not kept.
+
+## AutoCAD keys and aliases
+
+OpenCADStudio already has most of AutoCAD's keyboard: F1 to F12, Ctrl+0, 1,
+9, A, C, H, K, N, O, P, Q, R, S, V, W, X, Y, Z and Ctrl+Shift+C, S, V, plus
+183 AutoCAD-style command aliases (L, PL, TR, EX, O, CO, M, RO …), the
+`SHORTCUTS` panel to change any key, `CUIIMPORT` to load a key list from a
+file, and `ALIASEDIT` to change aliases or import an AutoCAD `.pgp`.
+
+`BPNKEYS APPLY` fills in the rest of AutoCAD's defaults that OpenCADStudio
+has commands for:
+
+- **Keys:** Ctrl+2 DesignCenter, Ctrl+3 tool palettes, Ctrl+4 Sheet Set
+  Manager, Ctrl+8 QuickCalc, Ctrl+B snap, Ctrl+D dynamic UCS, Ctrl+E isoplane,
+  Ctrl+G grid, Ctrl+J and Ctrl+M Enter, Ctrl+L ortho, Ctrl+U polar,
+  Ctrl+Shift+P Quick Properties. They are saved with OpenCADStudio's own
+  settings (the same as `SHORTCUTS SET`) and work straight away. Ctrl+F stays
+  Find, as OpenCADStudio has it; `BPNKEYS APPLY ALL` makes it object snap as
+  in AutoCAD.
+- **Aliases:** 44 AutoCAD aliases OpenCADStudio lacks, among them `DTEXT`,
+  `-LA`, `-H`, `-T`, `-I`, `3P`, `LS`, `DC`, `MREDO` and `SE`. They are added
+  to the end of your `ocad.pgp`, each line marked `; BPNKEYS`, after a backup
+  to `ocad.pgp.bak`. They work the next time OpenCADStudio starts. Aliases
+  you already have are never changed.
+
+`BPNKEYS REMOVE` clears the keys it set (and gives Ctrl+F back to Find) and
+takes its lines out of `ocad.pgp`.
+
+Not covered, because OpenCADStudio has no such command yet: Ctrl+6
+(dbConnect), Ctrl+7 (Markup Set Manager), Ctrl+T (tablet), Ctrl+Shift+H
+(hide palettes), Ctrl+Shift+I (infer constraints), and the commands CHANGE,
+XBIND, MATCHCELL, RECOVER, REINIT, CUSTOMIZE, TIME, STATUS, DDVPOINT,
+DDGRIPS and UCSMAN, with their aliases.
 
 ## ECW, JPEG 2000 and MrSID basemaps
 

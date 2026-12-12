@@ -13,8 +13,10 @@
 pub mod commands;
 pub mod doc;
 pub mod interactive;
+pub mod keys;
 pub mod kkp;
 pub mod settings;
+pub mod shapefile;
 
 use ocs_plugin_api::export_plugin;
 use ocs_plugin_api::host::{BuiltinPlugin, HostApi};
@@ -25,10 +27,10 @@ static MANIFEST: PluginManifest = PluginManifest {
     id: "com.opencadstudio.bpn",
     name: "BPN Bidang Tanah",
     version: env!("CARGO_PKG_VERSION"),
-    description: "Land-parcel drafting for ATR/BPN: TM-3 zones, topology checks, NIB, parcel annotation, survey plotting, GeoTIFF/ECW basemaps, classic AutoCAD look.",
+    description: "Land-parcel drafting for ATR/BPN: TM-3 zones, topology checks, NIB, parcel annotation, survey plotting, shapefile import/export, GeoTIFF/ECW basemaps, classic AutoCAD look and keys.",
     api_version: ApiVersion::CURRENT,
     ribbon_order: 60,
-    xdata_apps: &[],
+    xdata_apps: &["BPN_SHP"],
     command_prefixes: &["BPN"],
 };
 
@@ -88,6 +90,7 @@ impl CadModule for BpnModule {
                         small("BPNZONE", "TM-3 zone", "Z"),
                         small("BPNLAYERS", "Layers", "L"),
                         small("BPNSET", "Settings", "S"),
+                        small("BPNKEYS", "AutoCAD keys", "K"),
                     ],
                 },
                 RibbonGroup {
@@ -95,6 +98,8 @@ impl CadModule for BpnModule {
                     tools: vec![
                         tool("BPNIMPORT", "Import CSV", "I"),
                         tool("BPNBASEMAP", "Basemap", "B"),
+                        small("BPNSHPIN", "Import SHP", "S"),
+                        small("BPNSHPOUT", "Export SHP", "S"),
                         small("BPNGEO", "Lat/Long", "G"),
                         small("BPNLABEL", "Label XY", "X"),
                         small("BPNREZONE", "Re-zone", "R"),

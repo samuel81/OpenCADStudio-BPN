@@ -21,16 +21,19 @@ use ocs_plugin_api::host::{
 };
 
 /// Chord tolerance used when arcs are straightened for point tests.
-const SAGITTA: f64 = 0.005;
+pub(crate) const SAGITTA: f64 = 0.005;
 
 /// Every command, with its one-line help. The first word is the verb.
 pub const HELP: &[(&str, &str)] = &[
     ("BPNHELP", "this list"),
     ("BPNCLASSIC [BLACK]", "classic AutoCAD look: menu bar and toolbars, dark model space, full crosshair, survey units"),
+    ("BPNKEYS [APPLY [ALL]|REMOVE]", "AutoCAD's Ctrl and F keys and command aliases: show which are set, add the missing ones, or take them out again"),
     ("BPNZONE [zone|LIST]", "set the drawing's TM-3 zone (e.g. 48.2) and its geolocation"),
     ("BPNSET [key value]", "show or change settings (text height, decimals, NIB prefix, tolerances)"),
     ("BPNLAYERS [file.csv]", "create the BPN layers; a CSV of role,name,color,linetype,description overrides them"),
     ("BPNIMPORT [order] file", "import survey points from CSV/TXT (orders: AUTO PENZD PNEZD ENZ NEZ)"),
+    ("BPNSHPIN file.shp [LAYER name]", "import a shapefile: polygons become parcels with NIB labels, points survey points, lines polylines; its .prj is converted to the drawing's zone"),
+    ("BPNSHPOUT [TITIK] [REPLACE] file", "export the parcels (TITIK: survey points) to a shapefile with NIB, LUAS, KELILING and a TM-3 .prj"),
     ("BPNBASEMAP file", "attach a GeoTIFF (or ECW/JP2 via your own GDAL) and check its zone"),
     ("BPNGEO lat lon [name]", "place a point from latitude/longitude (decimal or DMS, S/W negative)"),
     ("BPNLABEL", "click points to label their X/Y (and lat/long with LABEL_LATLON ON)"),
@@ -64,13 +67,13 @@ pub fn split_command(cmd: &str) -> (String, &str) {
     }
 }
 
-fn unquote(s: &str) -> String {
+pub(crate) fn unquote(s: &str) -> String {
     s.trim().trim_matches('"').trim_matches('\'').to_string()
 }
 
-struct Ctx {
-    settings: Settings,
-    layers: LayerStandard,
+pub(crate) struct Ctx {
+    pub(crate) settings: Settings,
+    pub(crate) layers: LayerStandard,
 }
 
 impl Ctx {
@@ -79,7 +82,7 @@ impl Ctx {
         let layers = settings.layers();
         Ctx { settings, layers }
     }
-    fn h(&self) -> f64 {
+    pub(crate) fn h(&self) -> f64 {
         self.settings.text_height
     }
     fn style(&self) -> Style {
@@ -89,10 +92,10 @@ impl Ctx {
             comma: self.settings.decimal_comma,
         }
     }
-    fn layer(&self, role: LayerRole) -> String {
+    pub(crate) fn layer(&self, role: LayerRole) -> String {
         self.layers.name(role).to_string()
     }
-    fn fmt(&self, v: f64) -> String {
+    pub(crate) fn fmt(&self, v: f64) -> String {
         annotate::format_metres(v, self.settings.decimals, self.settings.decimal_comma)
     }
     /// The parcels to annotate, with repeated vertices removed so a closing
@@ -119,10 +122,13 @@ pub fn run(host: &mut dyn HostApi, cmd: &str) -> bool {
     match verb.as_str() {
         "BPNHELP" => help(host),
         "BPNCLASSIC" => classic(host, args),
+        "BPNKEYS" => crate::keys::run(host, args),
         "BPNZONE" => zone(host, &mut ctx, args),
         "BPNSET" => set(host, &mut ctx, args),
         "BPNLAYERS" => layers(host, &mut ctx, args),
         "BPNIMPORT" => import(host, &ctx, args),
+        "BPNSHPIN" => crate::shapefile::import(host, &mut ctx, args),
+        "BPNSHPOUT" => crate::shapefile::export(host, &ctx, args),
         "BPNBASEMAP" => basemap(host, &ctx, args),
         "BPNGEO" => geo(host, &mut ctx, args),
         "BPNLABEL" => label(host, &ctx),
@@ -153,13 +159,13 @@ fn help(host: &mut dyn HostApi) {
     }
 }
 
-fn save(host: &mut dyn HostApi, s: &Settings) {
+pub(crate) fn save(host: &mut dyn HostApi, s: &Settings) {
     if let Err(e) = s.save(host) {
         host.push_error(&format!("Could not store the BPN settings in the drawing: {e}"));
     }
 }
 
-fn require_zone(host: &mut dyn HostApi, ctx: &Ctx, verb: &str) -> Option<Tm3Zone> {
+pub(crate) fn require_zone(host: &mut dyn HostApi, ctx: &Ctx, verb: &str) -> Option<Tm3Zone> {
     if ctx.settings.zone.is_none() {
         host.push_error(&format!("{verb}: set the drawing's TM-3 zone first, e.g. BPNZONE 48.2"));
     }
@@ -216,6 +222,7 @@ fn classic(host: &mut dyn HostApi, args: &str) {
     } else {
         "  WSCURRENT RIBBON brings the ribbon (and its BPN tab) back; BPNCLASSIC BLACK uses a black background."
     });
+    host.push_output("  BPNKEYS shows AutoCAD's keys and aliases here; BPNKEYS APPLY adds the missing ones.");
     if !failed.is_empty() {
         host.push_error(&format!("This OpenCADStudio build did not take: {}", failed.join(", ")));
     }
@@ -254,7 +261,7 @@ fn zone(host: &mut dyn HostApi, ctx: &mut Ctx, args: &str) {
     }
 }
 
-fn apply_geolocation(host: &mut dyn HostApi, z: Tm3Zone) {
+pub(crate) fn apply_geolocation(host: &mut dyn HostApi, z: Tm3Zone) {
     let loc = GeoLocation {
         coordinate_system: format!("EPSG:{}", z.epsg()),
         design_point: [0.0, 0.0, 0.0],
@@ -1006,7 +1013,7 @@ fn survey_cmd(host: &mut dyn HostApi, ctx: &Ctx, method: Method) {
 
 // ── Topology ────────────────────────────────────────────────────────────
 
-fn no_parcels(host: &mut dyn HostApi, ctx: &Ctx, verb: &str) {
+pub(crate) fn no_parcels(host: &mut dyn HostApi, ctx: &Ctx, verb: &str) {
     host.push_error(&format!(
         "{verb}: no parcels. Select parcel polylines, or put closed polylines on layer {} (BPNLAYERS creates it).",
         ctx.layer(LayerRole::Parcel)
@@ -1015,7 +1022,7 @@ fn no_parcels(host: &mut dyn HostApi, ctx: &Ctx, verb: &str) {
 
 /// A command that found a selection works on it alone. BPNCHECK leaves the
 /// problem parcels selected, so say it every time rather than surprise anyone.
-fn say_selection_only(host: &mut dyn HostApi, verb: &str, n: usize) {
+pub(crate) fn say_selection_only(host: &mut dyn HostApi, verb: &str, n: usize) {
     host.push_info(&format!(
         "{verb}: working on the {n} selected parcel(s) only. Clear the selection (Esc) to work on every parcel."
     ));
@@ -1302,7 +1309,7 @@ fn clean(host: &mut dyn HostApi, ctx: &Ctx) {
 }
 
 /// Labels whose position lies inside each parcel (indices into `labels`).
-fn labels_inside(parcels: &[Parcel], labels: &[doc::Label]) -> Vec<Vec<usize>> {
+pub(crate) fn labels_inside(parcels: &[Parcel], labels: &[doc::Label]) -> Vec<Vec<usize>> {
     let polys: Vec<Vec<Pt>> = parcels.iter().map(|p| p.ring.densify(SAGITTA)).collect();
     let boxes: Vec<bpn_core::geom::BBox> = polys.iter().map(|p| bpn_core::geom::BBox::of(p)).collect();
     let index = bpn_core::index::GridIndex::new(&boxes);

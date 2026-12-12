@@ -2,7 +2,7 @@
 name = "opencad-bpn"
 version = "0.1.0"
 edition = "2021"
-description = "Land-parcel drafting for Open CAD Studio in the style of ATR/BPN work: TM-3 / DGN-95 coordinates, parcel topology checks, NIB tools, side lengths, coordinate tables, survey plotting, basemap checks and a classic AutoCAD look."
+description = "Land-parcel drafting for Open CAD Studio in the style of ATR/BPN work: TM-3 / DGN-95 coordinates, parcel topology checks, NIB tools, side lengths, coordinate tables, survey plotting, shapefile import and export, basemap checks and a classic AutoCAD look and keyboard."
 license = "GPL-3.0-only"
 
 [workspace]
@@ -19,6 +19,8 @@ bpn_core = { path = "crates/bpn_core" }
 # Codec types are re-exported by ocs_plugin_api as `acadrust`, so the plugin
 # and the host share one type identity — never add an acadrust dependency here.
 ocs_plugin_api = { path = "../../crates/ocs_plugin_api", features = ["host"] }
+# Already built for ocs_plugin_api's host feature; used to read the host's saved shortcuts.
+serde_json = "1"
 
 [profile.release]
 opt-level = 3

@@ -89,14 +89,22 @@ impl HostApi for TestHost {
         self.doc.add_entity(entity).expect("add entity")
     }
     fn bump_geometry(&mut self) {}
-    fn read_record(&self, _handle: Handle, _app_name: &str) -> Option<&ExtendedDataRecord> {
-        None
+    fn read_record(&self, handle: Handle, app_name: &str) -> Option<&ExtendedDataRecord> {
+        self.doc.get_entity(handle)?.common().extended_data.get_record(app_name)
     }
-    fn write_record(&mut self, _handle: Handle, _record: ExtendedDataRecord) -> bool {
-        false
+    fn write_record(&mut self, handle: Handle, record: ExtendedDataRecord) -> bool {
+        match self.doc.get_entity_mut(handle) {
+            Some(e) => {
+                e.common_mut().extended_data.upsert_record(record);
+                true
+            }
+            None => false,
+        }
     }
-    fn remove_record(&mut self, _handle: Handle, _app_name: &str) -> bool {
-        false
+    fn remove_record(&mut self, handle: Handle, app_name: &str) -> bool {
+        self.doc
+            .get_entity_mut(handle)
+            .is_some_and(|e| e.common_mut().extended_data.remove_record(app_name).is_some())
     }
     fn push_undo(&mut self, _label: &str) {}
     fn set_dirty(&mut self) {}
@@ -649,4 +657,371 @@ fn kkp_command_reports_a_connected_service() {
     host.out.clear();
     opencad_bpn::commands::kkp_cmd(&mut host, &FakeKkp, "NIB 999");
     assert!(host.said("NIB 999 was not found in KKP Web"), "{:?}", host.errors);
+}
+
+// ── Shapefiles ──────────────────────────────────────────────────────────
+
+fn temp_dir(tag: &str) -> std::path::PathBuf {
+    let dir = std::env::temp_dir().join(format!("bpn-{tag}-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap();
+    dir
+}
+
+fn read_shp(path: &std::path::Path) -> bpn_core::shp::Layer {
+    let shp = std::fs::read(path).unwrap();
+    let dbf = std::fs::read(path.with_extension("dbf")).unwrap();
+    bpn_core::shp::read(&shp, Some(&dbf), Some("UTF-8")).unwrap().layer
+}
+
+fn value(layer: &bpn_core::shp::Layer, row: usize, field: &str) -> String {
+    let i = layer
+        .fields
+        .iter()
+        .position(|f| f.name == field)
+        .unwrap_or_else(|| panic!("no field {field}"));
+    layer.features[row].values[i].clone()
+}
+
+fn closed_polylines_on(h: &TestHost, layer: &str) -> Vec<(Handle, Vec<Pt>)> {
+    h.doc
+        .entities()
+        .filter(|e| e.common().layer == layer)
+        .filter_map(|e| match e {
+            EntityType::LwPolyline(p) if p.is_closed => Some((
+                p.common.handle,
+                p.vertices.iter().map(|v| Pt::new(v.location.x, v.location.y)).collect(),
+            )),
+            _ => None,
+        })
+        .collect()
+}
+
+fn ring_area(pts: &[Pt]) -> f64 {
+    let n = pts.len();
+    (0..n)
+        .map(|i| pts[i].x * pts[(i + 1) % n].y - pts[(i + 1) % n].x * pts[i].y)
+        .sum::<f64>()
+        .abs()
+        / 2.0
+}
+
+#[test]
+fn shapefile_export_writes_parcels_with_nib_area_perimeter_and_prj() {
+    let dir = temp_dir("shpout");
+    let out = dir.join("bidang.shp");
+    let mut h = TestHost::default();
+    h.run("BPNZONE 48.2");
+    two_parcels(&mut h);
+    h.add_nib((236010.0, 817005.0), "31.71.01.01.00001");
+    h.add_nib((236030.0, 817005.0), "31.71.01.01.00002");
+
+    h.run(&format!("BPNSHPOUT {}", out.display()));
+    assert!(h.errors.is_empty(), "{:?}", h.errors);
+    assert!(h.said("2 parcel"), "{:?}", h.out);
+    for ext in ["shp", "shx", "dbf", "prj", "cpg"] {
+        assert!(out.with_extension(ext).exists(), "{ext} missing");
+    }
+    let prj = std::fs::read_to_string(out.with_extension("prj")).unwrap();
+    assert_eq!(
+        prj,
+        bpn_core::shp::prj::tm3(bpn_core::tm3::Tm3Zone::parse("48.2").unwrap())
+    );
+    let layer = read_shp(&out);
+    assert_eq!(layer.kind, bpn_core::shp::Kind::Polygon);
+    assert_eq!(layer.features.len(), 2);
+    let names: Vec<&str> = layer.fields.iter().map(|f| f.name.as_str()).collect();
+    assert_eq!(&names[..3], ["NIB", "LUAS", "KELILING"]);
+    let mut nibs: Vec<String> = (0..2).map(|r| value(&layer, r, "NIB")).collect();
+    nibs.sort();
+    assert_eq!(nibs, ["31.71.01.01.00001", "31.71.01.01.00002"]);
+    for r in 0..2 {
+        assert_eq!(value(&layer, r, "LUAS").parse::<f64>().unwrap(), 200.0);
+        assert_eq!(value(&layer, r, "KELILING").parse::<f64>().unwrap(), 60.0);
+    }
+
+    // An existing set is not overwritten without REPLACE.
+    let before = std::fs::read(&out).unwrap();
+    h.run(&format!("BPNSHPOUT {}", dir.join("bidang").display()));
+    assert!(h.said("already exist"), "{:?} {:?}", h.out, h.errors);
+    assert_eq!(std::fs::read(&out).unwrap(), before);
+    h.run(&format!("BPNSHPOUT REPLACE {}", out.display()));
+    assert!(h.errors.is_empty(), "{:?}", h.errors);
+    assert!(h.said("Replaced"), "{:?}", h.out);
+
+    // No zone, no export; a folder that is not there is refused.
+    let mut bare = TestHost::default();
+    two_parcels(&mut bare);
+    bare.run(&format!("BPNSHPOUT {}", dir.join("x.shp").display()));
+    assert!(!bare.errors.is_empty());
+    assert!(!dir.join("x.shp").exists());
+    h.run(&format!("BPNSHPOUT {}", dir.join("nope").join("x.shp").display()));
+    assert!(h.said("not found"), "{:?}", h.errors);
+    std::fs::remove_dir_all(&dir).ok();
+}
+
+#[test]
+fn shapefile_round_trip_keeps_holes_attributes_and_converts_zones() {
+    use bpn_core::shp::{self, Feature, Field, Geometry, Kind, Layer, P3};
+    use bpn_core::tm3::{rezone, Tm3Zone};
+    let dir = temp_dir("shpin");
+    let z49 = Tm3Zone::parse("49.1").unwrap();
+    let z48 = Tm3Zone::parse("48.2").unwrap();
+    // A 40 × 30 m parcel in zone 49.1 with a 10 × 10 m hole, and a plain one.
+    let (ox, oy) = rezone(z48, z49, 236000.0, 817000.0);
+    let p = |x: f64, y: f64| P3 {
+        x: ox + x,
+        y: oy + y,
+        z: 0.0,
+    };
+    let outer = vec![p(0.0, 0.0), p(0.0, 30.0), p(40.0, 30.0), p(40.0, 0.0), p(0.0, 0.0)];
+    let hole = vec![
+        p(10.0, 10.0),
+        p(20.0, 10.0),
+        p(20.0, 20.0),
+        p(10.0, 20.0),
+        p(10.0, 10.0),
+    ];
+    let second = vec![p(40.0, 0.0), p(40.0, 30.0), p(60.0, 30.0), p(60.0, 0.0), p(40.0, 0.0)];
+    let long = "Jl. Merdeka Utara ".repeat(13); // 234 characters
+    let src = Layer {
+        kind: Kind::Polygon,
+        has_z: false,
+        fields: vec![
+            Field::text("NIB", 20),
+            Field::text("PEMILIK", 254),
+            Field::number("TAHUN", 4, 0),
+        ],
+        features: vec![
+            Feature {
+                geometry: Geometry::Parts(vec![outer, hole]),
+                values: vec!["00001".into(), "Ñoño Sutrisno 林".into(), "1998".into()],
+            },
+            Feature {
+                geometry: Geometry::Parts(vec![second]),
+                values: vec!["00002".into(), long.trim_end().into(), "2024".into()],
+            },
+        ],
+    };
+    let files = shp::write(&src, (2026, 12, 12)).unwrap();
+    let input = dir.join("Persil 49.shp");
+    std::fs::write(&input, &files.shp).unwrap();
+    std::fs::write(input.with_extension("shx"), &files.shx).unwrap();
+    std::fs::write(input.with_extension("dbf"), &files.dbf).unwrap();
+    std::fs::write(input.with_extension("cpg"), "UTF-8").unwrap();
+    std::fs::write(input.with_extension("prj"), shp::prj::tm3(z49)).unwrap();
+
+    let mut h = TestHost::default();
+    h.run("BPNZONE 48.2");
+    h.run(&format!("BPNSHPIN \"{}\"", input.display()));
+    assert!(h.errors.is_empty(), "{:?}", h.errors);
+    assert!(h.said("converted to TM-3 48.2"), "{:?}", h.out);
+    let rings = closed_polylines_on(&h, "BPN_BIDANG");
+    assert_eq!(rings.len(), 3, "two outers and a hole");
+    // The outer lands where PROJ-equivalent rezoning puts it, at mm level.
+    let (wx, wy) = (236000.0, 817000.0);
+    assert!(
+        rings
+            .iter()
+            .any(|(_, r)| r.iter().any(|q| (q.x - wx).abs() < 1e-3 && (q.y - wy).abs() < 1e-3)),
+        "{rings:?}"
+    );
+    // Grid areas change between zones (the scale differs), so compare with
+    // the source rings converted point by point.
+    let in48 = |ring: &[P3]| -> Vec<Pt> {
+        ring[..ring.len() - 1]
+            .iter()
+            .map(|q| {
+                let (x, y) = rezone(z49, z48, q.x, q.y);
+                Pt::new(x, y)
+            })
+            .collect()
+    };
+    let src_parts = |i: usize| match &src.features[i].geometry {
+        Geometry::Parts(p) => p.clone(),
+        _ => unreachable!(),
+    };
+    let (outer48, hole48, second48) = (in48(&src_parts(0)[0]), in48(&src_parts(0)[1]), in48(&src_parts(1)[0]));
+    let mut want: Vec<f64> = [&hole48, &second48, &outer48].iter().map(|r| ring_area(r)).collect();
+    want.sort_by(f64::total_cmp);
+    let mut areas: Vec<f64> = rings.iter().map(|(_, r)| ring_area(r)).collect();
+    areas.sort_by(f64::total_cmp);
+    for (got, w) in areas.iter().zip(&want) {
+        assert!((got - w).abs() < 1e-6, "{areas:?} vs {want:?}");
+    }
+    assert!((want[0] - 100.0).abs() < 0.5, "the hole is about 10 × 10 m, {want:?}");
+    let mut nibs = h.texts_on("BPN_NIB");
+    nibs.sort();
+    assert_eq!(nibs, ["00001", "00002"]);
+    // Every ring carries its feature's attributes.
+    for (handle, _) in &rings {
+        assert!(h.read_record(*handle, "BPN_SHP").is_some(), "no XDATA on {handle:?}");
+    }
+
+    // Out again: one feature with its hole, the original fields kept.
+    let back = dir.join("back.shp");
+    h.run(&format!("BPNSHPOUT {}", back.display()));
+    assert!(h.errors.is_empty(), "{:?}", h.errors);
+    let layer = read_shp(&back);
+    assert_eq!(layer.features.len(), 2, "{:?}", h.out);
+    let names: Vec<&str> = layer.fields.iter().map(|f| f.name.as_str()).collect();
+    assert_eq!(names, ["NIB", "LUAS", "KELILING", "PEMILIK", "TAHUN"]);
+    let row = |nib: &str| (0..2).find(|&r| value(&layer, r, "NIB") == nib).unwrap();
+    let a = row("00001");
+    let b = row("00002");
+    assert_eq!(value(&layer, a, "PEMILIK"), "Ñoño Sutrisno 林");
+    assert_eq!(value(&layer, b, "PEMILIK"), long.trim_end());
+    assert_eq!(value(&layer, a, "TAHUN"), "1998");
+    let perimeter = |r: &[Pt]| (0..r.len()).map(|i| r[i].dist(r[(i + 1) % r.len()])).sum::<f64>();
+    let luas: f64 = value(&layer, a, "LUAS").parse().unwrap();
+    assert!(
+        (luas - (ring_area(&outer48) - ring_area(&hole48))).abs() < 0.0006,
+        "outer minus hole, {luas}"
+    );
+    let kel: f64 = value(&layer, a, "KELILING").parse().unwrap();
+    assert!(
+        (kel - (perimeter(&outer48) + perimeter(&hole48))).abs() < 0.0006,
+        "outer and hole, {kel}"
+    );
+    match &layer.features[a].geometry {
+        Geometry::Parts(parts) => assert_eq!(parts.len(), 2),
+        g => panic!("{g:?}"),
+    }
+
+    // A .prj this plugin cannot convert is refused before anything is drawn.
+    let bad = dir.join("bad.shp");
+    std::fs::write(&bad, &files.shp).unwrap();
+    std::fs::write(bad.with_extension("dbf"), &files.dbf).unwrap();
+    std::fs::write(
+        bad.with_extension("prj"),
+        r#"PROJCS["x",GEOGCS["x",DATUM["x",SPHEROID["Bessel 1841",6377397.155,299.1528128]],PRIMEM["Greenwich",0],UNIT["Degree",0.0174532925199433]],PROJECTION["Mercator"],UNIT["Meter",1]]"#,
+    )
+    .unwrap();
+    let count = h.doc.entities().count();
+    h.run(&format!("BPNSHPIN {} LAYER OTHER", bad.display()));
+    assert!(!h.errors.is_empty(), "{:?}", h.out);
+    assert_eq!(h.doc.entities().count(), count);
+    std::fs::remove_dir_all(&dir).ok();
+}
+
+#[test]
+fn shapefile_points_round_trip_with_names_and_heights() {
+    let dir = temp_dir("shppt");
+    let csv = dir.join("titik.csv");
+    std::fs::write(
+        &csv,
+        "Nama;X;Y;Z\nBT1;236000,123;817000,456;12,5\nBT2;236010;817000;12\n",
+    )
+    .unwrap();
+    let mut h = TestHost::default();
+    h.run("BPNZONE 48.2");
+    h.run(&format!("BPNIMPORT \"{}\"", csv.display()));
+    let out = dir.join("titik.shp");
+    h.run(&format!("BPNSHPOUT TITIK {}", out.display()));
+    assert!(h.errors.is_empty(), "{:?}", h.errors);
+    let layer = read_shp(&out);
+    assert_eq!(layer.kind, bpn_core::shp::Kind::Point);
+    assert!(layer.has_z);
+    assert_eq!(layer.features.len(), 2);
+    let row = (0..2).find(|&r| value(&layer, r, "NAMA") == "BT1").expect("BT1 named");
+    assert_eq!(value(&layer, row, "X").parse::<f64>().unwrap(), 236000.123);
+    assert_eq!(value(&layer, row, "Z").parse::<f64>().unwrap(), 12.5);
+
+    let mut g = TestHost::default();
+    g.run("BPNZONE 48.2");
+    g.run(&format!("BPNSHPIN {}", out.display()));
+    assert!(g.errors.is_empty(), "{:?}", g.errors);
+    assert_eq!(g.count_on("BPN_TITIK_UKUR"), 2);
+    let mut names = g.texts_on("BPN_NAMA_TITIK");
+    names.sort();
+    assert_eq!(names, ["BT1", "BT2"]);
+    std::fs::remove_dir_all(&dir).ok();
+}
+
+// ── AutoCAD keys ────────────────────────────────────────────────────────
+
+#[cfg(target_os = "linux")]
+#[test]
+fn keys_fill_only_free_keys_and_missing_aliases_and_come_out_again() {
+    let dir = temp_dir("keys");
+    let cfg = dir.join("OpenCADStudio");
+    std::fs::create_dir_all(&cfg).unwrap();
+    // Only this test reads the config folder.
+    std::env::set_var("XDG_CONFIG_HOME", &dir);
+    std::fs::write(
+        cfg.join("settings.json"),
+        r#"{"shortcuts":{"bindings":{"CTRL+F":"FIND","CTRL+1":"PROPERTIES","CTRL+D":"DIST","F3":"TOGGLEOSNAP"}}}"#,
+    )
+    .unwrap();
+    let pgp = "; OpenCADStudio command aliases.\nL,        *LINE\nLS,       *LAYERSTATE\n";
+    std::fs::write(cfg.join("ocad.pgp"), pgp).unwrap();
+
+    let mut h = TestHost::default();
+    h.run("BPNKEYS");
+    assert!(h.errors.is_empty(), "{:?}", h.errors);
+    assert!(h.said("Kept: Ctrl+F is FIND"), "{:?}", h.out);
+    assert!(h.said("Kept your alias LS = LAYERSTATE"), "{:?}", h.out);
+    assert!(h.quiet.is_empty(), "listing changes nothing");
+
+    h.run("BPNKEYS APPLY");
+    assert!(h.errors.is_empty(), "{:?}", h.errors);
+    assert!(
+        h.quiet.contains(&"SHORTCUTS SET CTRL+2 ADCENTER".to_string()),
+        "{:?}",
+        h.quiet
+    );
+    assert!(
+        h.quiet
+            .contains(&"SHORTCUTS SET CTRL+SHIFT+P QUICKPROPERTIES".to_string()),
+        "{:?}",
+        h.quiet
+    );
+    assert!(!h.quiet.contains(&"SHORTCUTS SET CTRL+1 PROPERTIES".to_string()));
+    assert!(!h
+        .quiet
+        .iter()
+        .any(|l| l.starts_with("SHORTCUTS SET CTRL+F ") || l.starts_with("SHORTCUTS SET CTRL+D ")));
+    let written = std::fs::read_to_string(cfg.join("ocad.pgp")).unwrap();
+    assert!(written.starts_with(pgp));
+    assert!(written.contains("DTEXT,") && written.contains("-H,"));
+    assert_eq!(std::fs::read_to_string(cfg.join("ocad.pgp.bak")).unwrap(), pgp);
+    assert!(h.said("starts again"), "{:?}", h.out);
+
+    // A second APPLY adds no alias twice.
+    h.run("BPNKEYS APPLY");
+    assert_eq!(std::fs::read_to_string(cfg.join("ocad.pgp")).unwrap(), written);
+
+    h.run("BPNKEYS APPLY ALL");
+    assert!(
+        h.quiet.contains(&"SHORTCUTS SET CTRL+F TOGGLEOSNAP".to_string()),
+        "{:?}",
+        h.quiet
+    );
+    assert!(h.said("SHORTCUTS SET CTRL+F FIND puts it back"), "{:?}", h.out);
+
+    // REMOVE: as the host would have saved it after APPLY ALL.
+    std::fs::write(
+        cfg.join("settings.json"),
+        r#"{"shortcuts":{"bindings":{"CTRL+F":"TOGGLEOSNAP","CTRL+1":"PROPERTIES","CTRL+2":"ADCENTER","CTRL+D":"TOGGLEDUCS"}}}"#,
+    )
+    .unwrap();
+    h.quiet.clear();
+    h.run("BPNKEYS REMOVE");
+    assert!(h.errors.is_empty(), "{:?}", h.errors);
+    assert!(
+        h.quiet.contains(&"SHORTCUTS SET CTRL+F FIND".to_string()),
+        "{:?}",
+        h.quiet
+    );
+    assert!(h.quiet.contains(&"SHORTCUTS CLEAR CTRL+2".to_string()), "{:?}", h.quiet);
+    assert!(h.quiet.contains(&"SHORTCUTS CLEAR CTRL+D".to_string()), "{:?}", h.quiet);
+    assert!(
+        !h.quiet.iter().any(|l| l.contains("CTRL+1")),
+        "OpenCADStudio's own keys stay"
+    );
+    assert_eq!(std::fs::read_to_string(cfg.join("ocad.pgp")).unwrap(), pgp);
+
+    h.run("BPNKEYS NONSENSE");
+    assert!(!h.errors.is_empty());
+    std::fs::remove_dir_all(&dir).ok();
 }

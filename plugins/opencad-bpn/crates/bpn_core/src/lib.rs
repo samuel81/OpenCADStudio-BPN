@@ -18,6 +18,7 @@
 //! - [`csv`]: coordinate file import (PENZD / PNEZD / ENZ / NEZ).
 //! - [`layers`]: the layer standard, overridable from a CSV file.
 //! - [`geotiff`]: GeoTIFF keys and world files, to check a basemap's CRS.
+//! - [`shp`]: ESRI Shapefile reading and writing, and `.prj` files.
 
 pub mod annotate;
 pub mod csv;
@@ -26,6 +27,7 @@ pub mod geotiff;
 pub mod index;
 pub mod layers;
 pub mod nib;
+pub mod shp;
 pub mod survey;
 pub mod tm3;
 pub mod topology;

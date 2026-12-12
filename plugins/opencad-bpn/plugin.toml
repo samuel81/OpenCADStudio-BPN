@@ -2,7 +2,7 @@
 id = "com.opencadstudio.bpn"
 name = "BPN Bidang Tanah"
 version = "0.1.0"
-description = "Land-parcel drafting for ATR/BPN: TM-3 zones, topology checks, NIB, parcel annotation, survey plotting, GeoTIFF/ECW basemaps, classic AutoCAD look."
+description = "Land-parcel drafting for ATR/BPN: TM-3 zones, topology checks, NIB, parcel annotation, survey plotting, shapefile import/export, GeoTIFF/ECW basemaps, classic AutoCAD look and keys."
 author = "OpenCADStudio-BPN contributors"
 license = "GPL-3.0-only"
 repository = "samuel81/OpenCADStudio-BPN"
@@ -16,4 +16,4 @@ rustc_version = "__RUSTC_VERSION__"
 acadrust_source = "__ACADRUST_SOURCE__"
 ribbon_order = 60
 command_prefixes = ["BPN"]
-xdata_apps = []
+xdata_apps = ["BPN_SHP"]

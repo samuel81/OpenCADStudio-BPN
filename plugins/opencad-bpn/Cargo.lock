@@ -585,6 +585,7 @@ version = "0.1.0"
 dependencies = [
  "bpn_core",
  "ocs_plugin_api",
+ "serde_json",
 ]
 
 [[package]]
