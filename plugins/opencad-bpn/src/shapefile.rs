@@ -33,6 +33,13 @@ const CHUNK: usize = 250;
 const PARCEL_FIELDS: [&str; 3] = ["NIB", "LUAS", "KELILING"];
 /// Fields the export always writes for survey points.
 const POINT_FIELDS: [&str; 4] = ["NAMA", "X", "Y", "Z"];
+/// Fields the export works out from the drawing, and the column that keeps
+/// a file's own value when it differs.
+const PARCEL_KEPT: [(&str, &str); 3] = [("NIB", "NIB_ASAL"), ("LUAS", "LUAS_ASAL"), ("KELILING", "KEL_ASAL")];
+const POINT_KEPT: [(&str, &str); 4] = [("NAMA", "NAMA_ASAL"), ("X", "X_ASAL"), ("Y", "Y_ASAL"), ("Z", "Z_ASAL")];
+/// Longest file name part of a feature id (bytes), so `FEATURE …` stays
+/// within a DXF string.
+const MAX_STEM: usize = 200;
 /// Attribute names that give a point its name, in order of preference.
 const NAME_FIELDS: [&str; 6] = ["NAMA", "NAME", "TITIK", "ID", "NO", "KODE"];
 
@@ -116,23 +123,55 @@ fn original_of(host: &dyn HostApi, h: Handle) -> Option<Original> {
 // ── Files ───────────────────────────────────────────────────────────────
 
 /// The file next to `shp` with the same name and extension `ext`, in any
-/// letter case.
+/// letter case (the name's own case first).
 fn sibling(shp: &Path, ext: &str) -> Option<PathBuf> {
     let stem = shp.file_stem()?.to_os_string();
     let dir = match shp.parent() {
         Some(d) if !d.as_os_str().is_empty() => d.to_path_buf(),
         _ => PathBuf::from("."),
     };
-    let exact = dir.join(Path::new(&stem).with_extension(ext));
+    // Not `with_extension`: that would pair `x.v2.shp` with `x.dbf`.
+    let mut name = stem.clone();
+    name.push(".");
+    name.push(ext);
+    let exact = dir.join(name);
     if exact.is_file() {
         return Some(exact);
     }
-    std::fs::read_dir(&dir).ok()?.flatten().map(|e| e.path()).find(|p| {
-        p.file_stem() == Some(stem.as_os_str())
-            && p.extension()
+    // Otherwise the extension in any case, the name exactly if one is there,
+    // else in any case too (as Windows would find it).
+    let stem_text = stem.to_string_lossy();
+    let mut found: Vec<PathBuf> = std::fs::read_dir(&dir)
+        .ok()?
+        .flatten()
+        .map(|e| e.path())
+        .filter(|p| {
+            p.extension()
                 .is_some_and(|e| e.to_string_lossy().eq_ignore_ascii_case(ext))
-            && p.is_file()
-    })
+                && p.file_stem()
+                    .is_some_and(|s| s.to_string_lossy().to_lowercase() == stem_text.to_lowercase())
+                && p.is_file()
+        })
+        .collect();
+    found.sort_by_key(|p| p.file_stem() != Some(stem.as_os_str()));
+    found.into_iter().next()
+}
+
+/// The start of the feature ids of one import: the file name (cut to
+/// [`MAX_STEM`] bytes) and a token of the moment, so two imports of files
+/// with the same name never share ids.
+fn feature_prefix(stem: &str) -> String {
+    let mut cut = stem.len().min(MAX_STEM);
+    while !stem.is_char_boundary(cut) {
+        cut -= 1;
+    }
+    let nanos = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_nanos())
+        .unwrap_or(0);
+    static SEQ: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+    let seq = SEQ.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    format!("{}@{:x}.{:x}", &stem[..cut], (nanos as u64) & 0xFF_FFFF_FFFF, seq)
 }
 
 fn file_name(p: &Path) -> String {
@@ -284,6 +323,7 @@ pub(crate) fn import(host: &mut dyn HostApi, ctx: &mut Ctx, args: &str) {
     };
     let mut zone = ctx.settings.zone;
     let mut zone_note = None;
+    let mut new_zone = None;
     if zone.is_none() {
         let picked = match &crs {
             Some(prj::Crs::Tm3(z)) => Some((*z, "from its .prj")),
@@ -294,13 +334,9 @@ pub(crate) fn import(host: &mut dyn HostApi, ctx: &mut Ctx, args: &str) {
         };
         match (picked, &crs) {
             (Some((z, why)), _) => {
-                if let Err(e) = ctx.settings.set("ZONE", &z.to_string()) {
-                    host.push_error(&format!("BPNSHPIN: {e}"));
-                    return;
-                }
-                save(host, &ctx.settings);
-                apply_geolocation(host, z);
+                // Set once the import is known to draw something.
                 zone = Some(z);
+                new_zone = Some(z);
                 zone_note = Some(format!("Drawing zone set to TM-3 {z} {why} (BPNZONE changes it)."));
             }
             (None, Some(_)) => {
@@ -338,6 +374,7 @@ pub(crate) fn import(host: &mut dyn HostApi, ctx: &mut Ctx, args: &str) {
         .file_stem()
         .map(|s| s.to_string_lossy().into_owned())
         .unwrap_or_default();
+    let run = feature_prefix(&stem);
     let h = ctx.h();
     let mut ents: Vec<EntityType> = Vec::new();
     let mut tags: Vec<Option<Original>> = Vec::new();
@@ -350,35 +387,13 @@ pub(crate) fn import(host: &mut dyn HostApi, ctx: &mut Ctx, args: &str) {
         (None, Kind::Point | Kind::MultiPoint) => ctx.layer(LayerRole::SurveyPoint),
         (None, Kind::PolyLine) => layer_name_for(&stem),
     };
-    match (&layer_opt, layer.kind) {
-        (None, Kind::Polygon) => {
-            doc::ensure_layer(host, &ctx.layers, LayerRole::Parcel);
-            doc::ensure_layer(host, &ctx.layers, LayerRole::Nib);
-        }
-        (None, Kind::Point | Kind::MultiPoint) => {
-            doc::ensure_layer(host, &ctx.layers, LayerRole::SurveyPoint);
-            doc::ensure_layer(host, &ctx.layers, LayerRole::SurveyLabel);
-        }
-        _ => {
-            let _ = host.add_layer(LayerConfig {
-                name: target.clone(),
-                ..Default::default()
-            });
-            if layer.kind == Kind::Polygon {
-                doc::ensure_layer(host, &ctx.layers, LayerRole::Nib);
-            }
-            if matches!(layer.kind, Kind::Point | Kind::MultiPoint) {
-                doc::ensure_layer(host, &ctx.layers, LayerRole::SurveyLabel);
-            }
-        }
-    }
     let nib_layer = ctx.layer(LayerRole::Nib);
     let label_layer = ctx.layer(LayerRole::SurveyLabel);
     let mut multipart = 0usize;
     let mut nulls = 0usize;
     for (i, f) in layer.features.iter().enumerate() {
         let original = |role: &str| Original {
-            feature: format!("{stem}#{}", i + 1),
+            feature: format!("{run}#{}", i + 1),
             role: role.to_string(),
             fields: layer.fields.iter().cloned().zip(f.values.iter().cloned()).collect(),
         };
@@ -447,7 +462,40 @@ pub(crate) fn import(host: &mut dyn HostApi, ctx: &mut Ctx, args: &str) {
         host.push_error(&format!("BPNSHPIN: {name} holds no shapes to draw"));
         return;
     }
+    // Only now, with something to draw, change the drawing.
+    if let Some(z) = new_zone {
+        if let Err(e) = ctx.settings.set("ZONE", &z.to_string()) {
+            host.push_error(&format!("BPNSHPIN: {e}"));
+            return;
+        }
+    }
+    match (&layer_opt, layer.kind) {
+        (None, Kind::Polygon) => {
+            doc::ensure_layer(host, &ctx.layers, LayerRole::Parcel);
+            doc::ensure_layer(host, &ctx.layers, LayerRole::Nib);
+        }
+        (None, Kind::Point | Kind::MultiPoint) => {
+            doc::ensure_layer(host, &ctx.layers, LayerRole::SurveyPoint);
+            doc::ensure_layer(host, &ctx.layers, LayerRole::SurveyLabel);
+        }
+        _ => {
+            let _ = host.add_layer(LayerConfig {
+                name: target.clone(),
+                ..Default::default()
+            });
+            if layer.kind == Kind::Polygon {
+                doc::ensure_layer(host, &ctx.layers, LayerRole::Nib);
+            }
+            if matches!(layer.kind, Kind::Point | Kind::MultiPoint) {
+                doc::ensure_layer(host, &ctx.layers, LayerRole::SurveyLabel);
+            }
+        }
+    }
     host.begin_undo_group("BPNSHPIN");
+    if let Some(z) = new_zone {
+        save(host, &ctx.settings);
+        apply_geolocation(host, z);
+    }
     let n_ents = ents.len();
     let handles = host.add_entities(ents);
     let mut refused = 0usize;
@@ -493,15 +541,46 @@ pub(crate) fn import(host: &mut dyn HostApi, ctx: &mut Ctx, args: &str) {
         host.push_info("  The file has no NIB field (or it is empty): BPNNIB numbers the parcels.");
     }
     if !layer.fields.is_empty() {
-        host.push_output(&format!(
-            "  Attributes kept with each shape ({}): BPNSHPOUT writes them back.",
-            layer
-                .fields
-                .iter()
-                .map(|f| f.name.as_str())
-                .collect::<Vec<_>>()
-                .join(", ")
-        ));
+        let list = layer
+            .fields
+            .iter()
+            .map(|f| f.name.as_str())
+            .collect::<Vec<_>>()
+            .join(", ");
+        let (exported_on, measured): (Option<String>, &[(&str, &str)]) = match layer.kind {
+            Kind::Polygon => (Some(ctx.layer(LayerRole::Parcel)), &PARCEL_KEPT),
+            Kind::Point | Kind::MultiPoint => (Some(ctx.layer(LayerRole::SurveyPoint)), &POINT_KEPT),
+            Kind::PolyLine => (None, &[]),
+        };
+        match exported_on {
+            Some(home) => {
+                let how = if target.eq_ignore_ascii_case(&home) {
+                    "BPNSHPOUT writes them back".to_string()
+                } else {
+                    format!("BPNSHPOUT writes them back for the shapes you select (they are not on {home})")
+                };
+                host.push_output(&format!("  Attributes kept with each shape ({list}): {how}."));
+                let ours: Vec<(&str, &str)> = measured
+                    .iter()
+                    .filter(|(n, _)| layer.fields.iter().any(|f| f.name.eq_ignore_ascii_case(n)))
+                    .copied()
+                    .collect();
+                if !ours.is_empty() {
+                    host.push_info(&format!(
+                        "  BPNSHPOUT takes {} from the drawing again; where the file's own value differs, the file's value goes out as {}.",
+                        ours.iter().map(|(n, _)| *n).collect::<Vec<_>>().join(", "),
+                        ours.iter().map(|(_, a)| *a).collect::<Vec<_>>().join(", ")
+                    ));
+                }
+            }
+            None => host.push_output(&format!("  Attributes kept with each polyline ({list}).")),
+        }
+    }
+    if layer.has_z && matches!(layer.kind, Kind::PolyLine | Kind::Polygon) && all_points(&layer).any(|p| p.z != 0.0) {
+        notes.push(
+            "the file's heights (Z) of lines and polygons were not kept: they are drawn flat (points keep theirs)"
+                .into(),
+        );
     }
     if let Some(n) = zone_note {
         host.push_output(&format!("  {n}"));
@@ -610,22 +689,129 @@ fn chords(r: &Ring) -> Vec<Pt> {
     out
 }
 
-/// `BPNSHPOUT [TITIK] [REPLACE] file.shp`
-pub(crate) fn export(host: &mut dyn HostApi, ctx: &Ctx, args: &str) {
-    let mut rest = args.trim();
+/// Split `BPNSHPOUT` arguments into the TITIK and REPLACE options (before
+/// or after the file name) and the file name.
+fn out_args(args: &str) -> Result<(bool, bool, String), String> {
     let (mut points, mut replace) = (false, false);
-    loop {
-        let (w, tail) = rest.split_once(char::is_whitespace).unwrap_or((rest, ""));
+    let mut option = |w: &str| {
         if w.eq_ignore_ascii_case("TITIK") {
             points = true;
+            true
         } else if w.eq_ignore_ascii_case("REPLACE") {
             replace = true;
+            true
         } else {
+            false
+        }
+    };
+    let mut rest = args.trim();
+    loop {
+        let (w, tail) = rest.split_once(char::is_whitespace).unwrap_or((rest, ""));
+        if w.is_empty() || !option(w) {
             break;
         }
         rest = tail.trim_start();
     }
-    if rest.is_empty() {
+    let path = if let Some(inner) = rest.strip_prefix('"') {
+        // A quoted name: options may follow the closing quote.
+        let (name, after) = inner.split_once('"').ok_or("the file name has no closing quote")?;
+        for w in after.split_whitespace() {
+            if !option(w) {
+                return Err(format!("did not understand {w:?} after the file name"));
+            }
+        }
+        name.to_string()
+    } else {
+        // Options after the name: TITIK or REPLACE as last words, as long
+        // as something is left for the name.
+        let mut name = rest.trim_end();
+        while let Some((before, last)) = name.rsplit_once(char::is_whitespace) {
+            if before.trim().is_empty() || !option(last) {
+                break;
+            }
+            name = before.trim_end();
+        }
+        unquote(name).to_string()
+    };
+    Ok((points, replace, path))
+}
+
+/// The export's file for extension `ext`: an existing file of the set in
+/// any letter case keeps its name; otherwise `ext` in the case the user
+/// typed `.shp`.
+fn target(shp: &Path, ext: &str, upper: bool) -> PathBuf {
+    if ext.eq_ignore_ascii_case("shp") {
+        return shp.to_path_buf();
+    }
+    sibling(shp, ext).unwrap_or_else(|| {
+        let mut name = shp.file_stem().unwrap_or_default().to_os_string();
+        name.push(".");
+        name.push(if upper {
+            ext.to_ascii_uppercase()
+        } else {
+            ext.to_string()
+        });
+        shp.with_file_name(name)
+    })
+}
+
+/// Write the files of a set: each to a temporary name beside it first,
+/// then, once all are written and every old file can be replaced, renamed
+/// into place, so a failure leaves the old set as it was.
+fn write_set(files: &[(PathBuf, &[u8])]) -> Result<(), String> {
+    let tmp_of = |p: &Path| {
+        let mut n = std::ffi::OsString::from(".");
+        n.push(p.file_name().unwrap_or_default());
+        n.push(".bpn-tmp");
+        p.with_file_name(n)
+    };
+    let mut written: Vec<PathBuf> = Vec::new();
+    let clean = |written: &[PathBuf]| {
+        for t in written {
+            let _ = std::fs::remove_file(t);
+        }
+    };
+    for (p, bytes) in files {
+        let t = tmp_of(p);
+        if let Err(e) = std::fs::write(&t, bytes) {
+            clean(&written);
+            let _ = std::fs::remove_file(&t);
+            return Err(format!("cannot write {}: {e}", p.display()));
+        }
+        written.push(t);
+    }
+    // An old file another program holds open (ArcGIS, QGIS on Windows)
+    // cannot be replaced: find out before anything is.
+    for (p, _) in files {
+        if p.exists() {
+            if let Err(e) = std::fs::OpenOptions::new().write(true).open(p) {
+                clean(&written);
+                return Err(format!(
+                    "cannot replace {}: {e} (is it open in another program?); nothing was changed",
+                    p.display()
+                ));
+            }
+        }
+    }
+    for ((p, _), t) in files.iter().zip(&written) {
+        if let Err(e) = std::fs::rename(t, p) {
+            clean(&written);
+            return Err(format!("cannot write {}: {e}", p.display()));
+        }
+    }
+    Ok(())
+}
+
+/// `BPNSHPOUT [TITIK] [REPLACE] file.shp [TITIK] [REPLACE]`
+pub(crate) fn export(host: &mut dyn HostApi, ctx: &Ctx, args: &str) {
+    let (points, replace, name) = match out_args(args) {
+        Ok(a) => a,
+        Err(e) => {
+            host.push_error(&format!("BPNSHPOUT: {e}"));
+            return;
+        }
+    };
+    if name.is_empty() {
         let verb = match (points, replace) {
             (false, false) => "BPNSHPOUT",
             (true, false) => "BPNSHPOUT TITIK",
@@ -645,22 +831,31 @@ pub(crate) fn export(host: &mut dyn HostApi, ctx: &Ctx, args: &str) {
     let Some(zone) = require_zone(host, ctx, "BPNSHPOUT") else {
         return;
     };
-    let mut path = PathBuf::from(unquote(rest));
-    if !path.extension().is_some_and(|e| e.eq_ignore_ascii_case("shp")) {
-        let mut s = path.into_os_string();
-        s.push(".shp");
-        path = PathBuf::from(s);
-    }
-    let set: Vec<PathBuf> = ["shp", "shx", "dbf", "prj", "cpg"]
-        .iter()
-        .map(|e| path.with_extension(e))
-        .collect();
+    let mut path = PathBuf::from(&name);
+    let upper = match path.extension() {
+        Some(e) if e.eq_ignore_ascii_case("shp") => e.to_string_lossy() == "SHP",
+        _ => {
+            let mut s = path.into_os_string();
+            s.push(".shp");
+            path = PathBuf::from(s);
+            false
+        }
+    };
     if let Some(dir) = path.parent().filter(|d| !d.as_os_str().is_empty()) {
         if !dir.is_dir() {
             host.push_error(&format!("BPNSHPOUT: folder {} not found", dir.display()));
             return;
         }
     }
+    // A set already there in another letter case is the same set: keep its
+    // names, so the files still go together on a case-sensitive disk.
+    if let Some(old) = sibling(&path, "shp") {
+        path = old;
+    }
+    let set: Vec<PathBuf> = ["shp", "shx", "dbf", "prj", "cpg"]
+        .iter()
+        .map(|e| target(&path, e, upper))
+        .collect();
     let existing: Vec<String> = set.iter().filter(|p| p.exists()).map(|p| file_name(p)).collect();
     if !existing.is_empty() && !replace {
         host.push_error(&format!(
@@ -677,9 +872,10 @@ pub(crate) fn export(host: &mut dyn HostApi, ctx: &Ctx, args: &str) {
     } else {
         parcel_layer(host, ctx)
     };
-    let Some((layer, summary, notes)) = built else {
+    let Some((mut layer, summary, mut notes)) = built else {
         return;
     };
+    finish_fields(&mut layer, &mut notes);
     let files = match shp::write(&layer, today()) {
         Ok(f) => f,
         Err(e) => {
@@ -695,10 +891,20 @@ pub(crate) fn export(host: &mut dyn HostApi, ctx: &Ctx, args: &str) {
         prj_text.as_bytes(),
         shp::CPG.as_bytes(),
     ];
-    for (p, bytes) in set.iter().zip(contents) {
-        if let Err(e) = std::fs::write(p, bytes) {
-            host.push_error(&format!("BPNSHPOUT: cannot write {}: {e}", p.display()));
-            return;
+    let pairs: Vec<(PathBuf, &[u8])> = set.iter().cloned().zip(contents).collect();
+    if let Err(e) = write_set(&pairs) {
+        host.push_error(&format!("BPNSHPOUT: {e}"));
+        return;
+    }
+    // Spatial indexes of the old set describe shapes that are gone.
+    let mut stale = Vec::new();
+    if !existing.is_empty() {
+        for ext in ["qix", "sbn", "sbx"] {
+            if let Some(p) = sibling(&path, ext) {
+                if std::fs::remove_file(&p).is_ok() {
+                    stale.push(file_name(&p));
+                }
+            }
         }
     }
     host.push_output(&format!(
@@ -719,9 +925,91 @@ pub(crate) fn export(host: &mut dyn HostApi, ctx: &Ctx, args: &str) {
     if !existing.is_empty() {
         host.push_info(&format!("  Replaced {}.", existing.join(", ")));
     }
+    if !stale.is_empty() {
+        host.push_info(&format!(
+            "  Removed the old spatial index {} (it described the old shapes).",
+            stale.join(", ")
+        ));
+    }
     for n in notes {
         host.push_info(&format!("  {n}"));
     }
+}
+
+/// Make the column names valid for a `.dbf` and keep at most
+/// [`shp::MAX_FIELDS`] columns, saying what changed.
+fn finish_fields(layer: &mut Layer, notes: &mut Vec<String>) {
+    if layer.fields.len() > shp::MAX_FIELDS {
+        let dropped: Vec<String> = layer.fields[shp::MAX_FIELDS..].iter().map(|f| f.name.clone()).collect();
+        layer.fields.truncate(shp::MAX_FIELDS);
+        for f in &mut layer.features {
+            f.values.truncate(shp::MAX_FIELDS);
+        }
+        notes.push(format!(
+            "A .dbf holds at most {} columns; left out {}.",
+            shp::MAX_FIELDS,
+            dropped.join(", ")
+        ));
+    }
+    let changed = shp::fix_field_names(&mut layer.fields);
+    if !changed.is_empty() {
+        notes.push(format!(
+            "Column name(s) changed to fit a .dbf (ASCII letters, digits and _, at most 10): {}.",
+            changed
+                .iter()
+                .map(|(a, b)| format!("{a} → {b}"))
+                .collect::<Vec<_>>()
+                .join(", ")
+        ));
+    }
+}
+
+/// When a feature's file had its own value for a column the export works
+/// out again, and any of them differs from what is written now, the file's
+/// values as a column of their own (named `asal`).
+fn kept_column(
+    name: &str,
+    asal: &str,
+    originals: &[Option<&Original>],
+    written: &[String],
+    numeric: bool,
+) -> Option<(Field, Vec<String>)> {
+    let mut field: Option<Field> = None;
+    let mut values = Vec::with_capacity(originals.len());
+    let mut differs = false;
+    for (o, now) in originals.iter().zip(written) {
+        let found = o.and_then(|o| o.fields.iter().find(|(f, _)| f.name.eq_ignore_ascii_case(name)));
+        let v = found.map(|(_, v)| v.trim().to_string()).unwrap_or_default();
+        if let Some((f, _)) = found {
+            match &mut field {
+                None => field = Some(f.clone()),
+                Some(g) => {
+                    if g.kind != f.kind {
+                        g.kind = 'C';
+                        g.dec = 0;
+                    } else {
+                        g.dec = g.dec.max(f.dec);
+                    }
+                    g.len = g.len.max(f.len);
+                }
+            }
+        }
+        if !v.is_empty() {
+            let same = if numeric {
+                matches!((v.parse::<f64>(), now.trim().parse::<f64>()), (Ok(a), Ok(b)) if (a - b).abs() < 0.0005)
+            } else {
+                v == now.trim()
+            };
+            differs |= !same;
+        }
+        values.push(v);
+    }
+    let mut f = field.filter(|_| differs)?;
+    f.name = asal.to_string();
+    if f.len == 0 {
+        f.len = 1;
+    }
+    Some((f, values))
 }
 
 struct OutParcel {
@@ -765,6 +1053,42 @@ fn parcel_layer(host: &mut dyn HostApi, ctx: &Ctx) -> Option<Built> {
                 holes: Vec::new(),
                 original: o,
             }),
+        }
+    }
+    // A selection that has a parcel but not its holes: take the holes too,
+    // or LUAS would be written without them.
+    let mut added_holes = 0usize;
+    if from_selection {
+        let wanted: Vec<&str> = outs
+            .iter()
+            .filter_map(|o| o.original.as_ref().map(|x| x.feature.as_str()))
+            .collect();
+        if !wanted.is_empty() {
+            let have: Vec<Handle> = parcels.iter().map(|p| p.handle).collect();
+            let mut layers: Vec<String> = parcels.iter().map(|p| p.entity.common().layer.clone()).collect();
+            layers.sort();
+            layers.dedup();
+            for l in &layers {
+                let more: Vec<Handle> = doc::handles_on_layer(host, l, &[ReaderEntityKind::Polyline])
+                    .into_iter()
+                    .filter(|h| !have.contains(h))
+                    .collect();
+                for (handle, e) in doc::fetch(host, &more) {
+                    let Some(o) = original_of(host, handle) else { continue };
+                    if o.role != "HOLE" || !wanted.contains(&o.feature.as_str()) {
+                        continue;
+                    }
+                    let Some(r) = doc::ring_of(&e).filter(|r| r.closed) else {
+                        continue;
+                    };
+                    let ring = r.simplified(ctx.settings.eps);
+                    let pts = chords(&ring);
+                    if ring.vertices.len() >= 3 && pts.len() >= 3 && ring.area() > 0.0 {
+                        holes.push((ring, pts, o.feature));
+                        added_holes += 1;
+                    }
+                }
+            }
         }
     }
     for (ring, pts, feature) in holes {
@@ -841,17 +1165,25 @@ fn parcel_layer(host: &mut dyn HostApi, ctx: &Ctx) -> Option<Built> {
         number_field("LUAS", &areas, 3, 16),
         number_field("KELILING", &perimeters, 3, 16),
     ];
+    let area_text: Vec<String> = areas.iter().map(|&a| shp::format_number(a, 3)).collect();
+    let perimeter_text: Vec<String> = perimeters.iter().map(|&a| shp::format_number(a, 3)).collect();
+    let kept: Vec<(Field, Vec<String>)> = [
+        (PARCEL_KEPT[0], &nibs, false),
+        (PARCEL_KEPT[1], &area_text, true),
+        (PARCEL_KEPT[2], &perimeter_text, true),
+    ]
+    .into_iter()
+    .filter_map(|((name, asal), now, numeric)| kept_column(name, asal, &originals, now, numeric))
+    .collect();
+    fields.extend(kept.iter().map(|(f, _)| f.clone()));
     fields.extend(extra.iter().cloned());
     let features: Vec<Feature> = outs
         .iter()
         .enumerate()
         .map(|(i, o)| {
             let hole_pts: Vec<Vec<Pt>> = o.holes.iter().map(|(_, h)| h.clone()).collect();
-            let mut values = vec![
-                nibs[i].clone(),
-                shp::format_number(areas[i], 3),
-                shp::format_number(perimeters[i], 3),
-            ];
+            let mut values = vec![nibs[i].clone(), area_text[i].clone(), perimeter_text[i].clone()];
+            values.extend(kept.iter().map(|(_, v)| v[i].clone()));
             values.extend(original_values(o.original.as_ref(), &extra));
             Feature {
                 geometry: Geometry::Parts(shp::orient_polygon(&o.pts, &hole_pts)),
@@ -860,6 +1192,17 @@ fn parcel_layer(host: &mut dyn HostApi, ctx: &Ctx) -> Option<Built> {
         })
         .collect();
     let mut notes = Vec::new();
+    if !kept.is_empty() {
+        notes.push(format!(
+            "{}: the values the imported file had, where the drawing now gives others.",
+            kept.iter().map(|(f, _)| f.name.as_str()).collect::<Vec<_>>().join(", ")
+        ));
+    }
+    if added_holes > 0 {
+        notes.push(format!(
+            "Took {added_holes} hole(s) of the selected parcels along, though they were not selected."
+        ));
+    }
     let hole_count: usize = outs.iter().map(|o| o.holes.len()).sum();
     if hole_count > 0 {
         notes.push(format!("{hole_count} hole(s) written inside their parcels."));
@@ -978,17 +1321,25 @@ fn point_layer(host: &mut dyn HostApi, ctx: &Ctx) -> Option<Built> {
         number_field("Y", &ys, 3, 14),
         number_field("Z", &zs, 3, 10),
     ];
+    let text_of = |v: &[f64]| v.iter().map(|&a| shp::format_number(a, 3)).collect::<Vec<_>>();
+    let (xt, yt, zt) = (text_of(&xs), text_of(&ys), text_of(&zs));
+    let kept: Vec<(Field, Vec<String>)> = [
+        (POINT_KEPT[0], &name_vals, false),
+        (POINT_KEPT[1], &xt, true),
+        (POINT_KEPT[2], &yt, true),
+        (POINT_KEPT[3], &zt, true),
+    ]
+    .into_iter()
+    .filter_map(|((name, asal), now, numeric)| kept_column(name, asal, &refs, now, numeric))
+    .collect();
+    fields.extend(kept.iter().map(|(f, _)| f.clone()));
     fields.extend(extra.iter().cloned());
     let features = pts
         .iter()
         .enumerate()
         .map(|(i, (_, p))| {
-            let mut values = vec![
-                name_vals[i].clone(),
-                shp::format_number(p.x, 3),
-                shp::format_number(p.y, 3),
-                shp::format_number(p.z, 3),
-            ];
+            let mut values = vec![name_vals[i].clone(), xt[i].clone(), yt[i].clone(), zt[i].clone()];
+            values.extend(kept.iter().map(|(_, v)| v[i].clone()));
             values.extend(original_values(refs[i], &extra));
             Feature {
                 geometry: Geometry::Points(vec![*p]),
@@ -998,6 +1349,12 @@ fn point_layer(host: &mut dyn HostApi, ctx: &Ctx) -> Option<Built> {
         .collect::<Vec<_>>();
     let unnamed = name_vals.iter().filter(|n| n.is_empty()).count();
     let mut notes = Vec::new();
+    if !kept.is_empty() {
+        notes.push(format!(
+            "{}: the values the imported file had, where the drawing now gives others.",
+            kept.iter().map(|(f, _)| f.name.as_str()).collect::<Vec<_>>().join(", ")
+        ));
+    }
     if unnamed > 0 {
         notes.push(format!(
             "{unnamed} point(s) have no name label next to them; their NAMA is empty."
@@ -1066,6 +1423,52 @@ mod tests {
         assert_eq!(f, vec![Field::text("NO", 10), Field::number("HARGA", 12, 2)]);
         assert_eq!(original_values(Some(&b), &f), vec!["x".to_string(), "5.00".to_string()]);
         assert_eq!(original_values(None, &f), vec![String::new(), String::new()]);
+    }
+
+    #[test]
+    fn export_options_before_or_after_the_name() {
+        let ok = |a: &str| out_args(a).unwrap();
+        assert_eq!(ok("out.shp"), (false, false, "out.shp".into()));
+        assert_eq!(ok("TITIK out.shp"), (true, false, "out.shp".into()));
+        assert_eq!(ok("out.shp TITIK"), (true, false, "out.shp".into()));
+        assert_eq!(ok("REPLACE my file.shp titik"), (true, true, "my file.shp".into()));
+        assert_eq!(
+            ok("\"C:\\data\\a b.shp\" REPLACE"),
+            (false, true, "C:\\data\\a b.shp".into())
+        );
+        assert_eq!(ok("TITIK"), (true, false, String::new()));
+        assert_eq!(ok("TITIK REPLACE"), (true, true, String::new()));
+        assert!(out_args("\"a.shp\" NOW").is_err());
+        assert!(out_args("\"a.shp").is_err());
+    }
+
+    #[test]
+    fn file_values_that_differ_get_their_own_column() {
+        let o = |v: &str| Original {
+            feature: "a#1".into(),
+            role: "OUTER".into(),
+            fields: vec![(Field::number("LUAS", 16, 3), v.into())],
+        };
+        let (a, b) = (o("400.000"), o("999.5"));
+        // The same values (to half a millimetre): no column.
+        assert!(kept_column(
+            "LUAS",
+            "LUAS_ASAL",
+            &[Some(&a), None],
+            &["400.0002".into(), "1.000".into()],
+            true
+        )
+        .is_none());
+        let (f, v) = kept_column(
+            "LUAS",
+            "LUAS_ASAL",
+            &[Some(&a), Some(&b)],
+            &["400.000".into(), "990.000".into()],
+            true,
+        )
+        .unwrap();
+        assert_eq!(f, Field::number("LUAS_ASAL", 16, 3));
+        assert_eq!(v, ["400.000", "999.5"]);
     }
 
     #[test]
