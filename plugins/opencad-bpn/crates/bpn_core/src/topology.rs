@@ -15,8 +15,8 @@
 //! village sheet of thousands of parcels checks in milliseconds.
 
 use crate::geom::{
-    dist_point_segment, distance_to_boundary, interior_point, point_in_polygon, polygon_signed_area, proper_crossing,
-    BBox, Pt, Ring,
+    arc_midpoint, dist_point_segment, distance_to_boundary, interior_point, point_in_polygon, polygon_signed_area,
+    proper_crossing, BBox, Pt, Ring,
 };
 use crate::index::GridIndex;
 use crate::nib;
@@ -40,7 +40,10 @@ pub struct LabelInput {
 /// Tolerances, in drawing units (metres).
 #[derive(Debug, Clone, Copy)]
 pub struct CheckConfig {
-    /// Points closer than this are the same point (default 0.5 mm).
+    /// Points closer than this are the same point, and a corner this close
+    /// to a neighbour's side is on it (default 2 mm). Survey coordinates are
+    /// rounded to the millimetre, so a corner meeting a slanted side can sit
+    /// up to about 1.4 mm off it with nothing wrong.
     pub eps: f64,
     /// A corner within this distance of a neighbour's boundary, but not on
     /// it, is a gap or sliver (default 5 cm).
@@ -56,10 +59,17 @@ pub struct CheckConfig {
     pub threads: usize,
 }
 
+/// The default point tolerance, 2 mm (see [`CheckConfig::eps`]).
+pub const DEFAULT_EPS: f64 = 0.002;
+
+/// Coordinates further than this from the origin (a million kilometres) are
+/// not map coordinates: bad data or a unit mix-up.
+const MAX_COORD: f64 = 1e9;
+
 impl Default for CheckConfig {
     fn default() -> Self {
         CheckConfig {
-            eps: 0.0005,
+            eps: DEFAULT_EPS,
             gap_tolerance: 0.05,
             min_area: 0.01,
             arc_sagitta: 0.005,
@@ -98,6 +108,9 @@ pub enum IssueKind {
     OrphanLabel,
     /// The same NIB labels more than one parcel.
     DuplicateNib,
+    /// A vertex is not a usable number (NaN, infinite, or further than a
+    /// million kilometres out). The parcel is left out of every other check.
+    BadCoordinates,
 }
 
 impl IssueKind {
@@ -116,6 +129,7 @@ impl IssueKind {
             IssueKind::MultipleLabels => "several NIB labels",
             IssueKind::OrphanLabel => "NIB label outside parcels",
             IssueKind::DuplicateNib => "duplicate NIB",
+            IssueKind::BadCoordinates => "bad coordinates",
         }
     }
 
@@ -134,6 +148,7 @@ impl IssueKind {
             IssueKind::MultipleLabels => "NIB lebih dari satu",
             IssueKind::OrphanLabel => "NIB di luar bidang",
             IssueKind::DuplicateNib => "NIB ganda",
+            IssueKind::BadCoordinates => "koordinat tidak valid",
         }
     }
 }
@@ -188,9 +203,14 @@ struct Prepared {
     id: u64,
     /// The boundary with arcs straightened, for crossings and containment.
     pts: Vec<Pt>,
-    /// The drawn corners only, for the gap check: a point on an arc's
-    /// straightened run is not a corner.
+    /// The drawn corners, and the middle of each arc side, for the gap
+    /// check: a point on an arc's straightened run is not a corner, but the
+    /// middle of an arc is where it strays furthest from a neighbour that
+    /// follows its chord.
     corners: Vec<Pt>,
+    /// `pts` without points that lie on the line between their neighbours,
+    /// for telling a duplicate parcel from an overlapping one.
+    shape: Vec<Pt>,
     bbox: BBox,
     usable: bool,
 }
@@ -247,6 +267,35 @@ pub fn check(parcels: &[ParcelInput], labels: &[LabelInput], cfg: &CheckConfig) 
 
 fn prepare(p: &ParcelInput, cfg: &CheckConfig, issues: &mut Vec<Issue>) -> Prepared {
     let ring = &p.ring;
+    let ok = |v: f64| v.is_finite() && v.abs() <= MAX_COORD;
+    if let Some(bad) = ring
+        .vertices
+        .iter()
+        .position(|v| !ok(v.p.x) || !ok(v.p.y) || !v.bulge.is_finite())
+    {
+        // Mark it at a corner that is a real place, if it has one.
+        let at = ring
+            .vertices
+            .iter()
+            .map(|v| v.p)
+            .find(|q| ok(q.x) && ok(q.y))
+            .unwrap_or_default();
+        issues.push(Issue {
+            kind: IssueKind::BadCoordinates,
+            at,
+            parcels: vec![p.id],
+            labels: vec![],
+            value: bad as f64,
+        });
+        return Prepared {
+            id: p.id,
+            pts: Vec::new(),
+            corners: Vec::new(),
+            shape: Vec::new(),
+            bbox: BBox::empty(),
+            usable: false,
+        };
+    }
     let first = ring.vertices.first().map(|v| v.p).unwrap_or_default();
     let mut closes_by_touch = false;
     if !ring.closed {
@@ -332,7 +381,7 @@ fn prepare(p: &ParcelInput, cfg: &CheckConfig, issues: &mut Vec<Issue>) -> Prepa
     // A figure-eight nets out to little or no area, so look for the crossing
     // before judging the area.
     if clean.len() >= 4 {
-        if let Some(at) = self_crossing(&clean, cfg.eps) {
+        if let Some(at) = self_crossing(&clean, cfg.eps).or_else(|| self_touch(&clean, cfg.eps, cfg.gap_tolerance)) {
             issues.push(Issue {
                 kind: IssueKind::SelfIntersection,
                 at,
@@ -353,17 +402,80 @@ fn prepare(p: &ParcelInput, cfg: &CheckConfig, issues: &mut Vec<Issue>) -> Prepa
         return Prepared {
             id: p.id,
             bbox: BBox::of(&clean),
+            shape: Vec::new(),
             pts: clean,
-            corners: ring.vertices.iter().map(|v| v.p).collect(),
+            corners: Vec::new(),
             usable: false,
         };
     }
+    let corners = ring
+        .vertices
+        .iter()
+        .map(|v| v.p)
+        .chain(
+            closed_ring
+                .segments()
+                .filter(|(_, _, bulge)| *bulge != 0.0)
+                .map(|(a, b, bulge)| arc_midpoint(a, b, bulge)),
+        )
+        .collect();
     Prepared {
         id: p.id,
         bbox: BBox::of(&clean),
+        shape: without_straight_points(&clean, cfg.eps),
         pts: clean,
-        corners: ring.vertices.iter().map(|v| v.p).collect(),
+        corners,
         usable: usable_shape,
+    }
+}
+
+/// A vertex touching a side it does not belong to: a spike (the boundary
+/// running out and straight back along itself), a vertex repeated out of
+/// order, or a corner pinched onto another side. None of these cross, so
+/// [`self_crossing`] does not see them.
+///
+/// A stray vertex a few centimetres off its corner doubles back onto the
+/// next side too; that is already reported as a very short side, so a touch
+/// across one side no longer than `short` is left to that report.
+fn self_touch(pts: &[Pt], eps: f64, short: f64) -> Option<Pt> {
+    let n = pts.len();
+    let sides: Vec<BBox> = (0..n)
+        .map(|j| BBox::of(&[pts[j], pts[(j + 1) % n]]).expand(eps))
+        .collect();
+    for (k, &p) in pts.iter().enumerate() {
+        let (prev, next) = (pts[(k + n - 1) % n], pts[(k + 1) % n]);
+        for (j, side) in sides.iter().enumerate() {
+            if j == k || (j + 1) % n == k || !side.contains(p) {
+                continue;
+            }
+            // The side after the next one, or before the previous one.
+            if (j == (k + 1) % n && p.dist(next) <= short) || ((j + 2) % n == k && p.dist(prev) <= short) {
+                continue;
+            }
+            if dist_point_segment(p, pts[j], pts[(j + 1) % n]) <= eps {
+                return Some(p);
+            }
+        }
+    }
+    None
+}
+
+/// `pts` without the points that lie within `eps` of the line through their
+/// two neighbours. Each point is judged against its own neighbours, so a run
+/// of near-straight points along an arc is not worn away step by step.
+fn without_straight_points(pts: &[Pt], eps: f64) -> Vec<Pt> {
+    let n = pts.len();
+    if n < 4 {
+        return pts.to_vec();
+    }
+    let kept: Vec<Pt> = (0..n)
+        .filter(|&i| dist_point_segment(pts[i], pts[(i + n - 1) % n], pts[(i + 1) % n]) > eps)
+        .map(|i| pts[i])
+        .collect();
+    if kept.len() < 3 {
+        pts.to_vec()
+    } else {
+        kept
     }
 }
 
@@ -392,14 +504,24 @@ fn strictly_inside(p: Pt, poly: &[Pt], eps: f64) -> bool {
     point_in_polygon(p, poly) && distance_to_boundary(p, poly) > eps
 }
 
+/// The same outline: the same corners in the same cyclic order, walked
+/// either way round, starting anywhere.
 fn same_shape(a: &[Pt], b: &[Pt], eps: f64) -> bool {
-    a.len() == b.len() && a.iter().all(|p| b.iter().any(|q| p.dist(*q) <= eps))
+    let n = a.len();
+    if n == 0 || n != b.len() {
+        return false;
+    }
+    (0..n).filter(|&j| b[j].dist(a[0]) <= eps).any(|j| {
+        let forward = (0..n).all(|k| a[k].dist(b[(j + k) % n]) <= eps);
+        let backward = (0..n).all(|k| a[k].dist(b[(j + n - k) % n]) <= eps);
+        forward || backward
+    })
 }
 
 fn check_pair(a: &Prepared, b: &Prepared, cfg: &CheckConfig) -> Vec<Issue> {
     let eps = cfg.eps;
     let ids = vec![a.id.min(b.id), a.id.max(b.id)];
-    if same_shape(&a.pts, &b.pts, eps) {
+    if same_shape(&a.shape, &b.shape, eps) {
         return vec![Issue {
             kind: IssueKind::DuplicateParcel,
             at: a.pts[0],
@@ -942,5 +1064,199 @@ mod tests {
             serial.count(IssueKind::Overlap) >= 1,
             "moving a corner out 1 cm overlaps the neighbour"
         );
+    }
+
+    fn ring_of(pts: &[(f64, f64)]) -> Ring {
+        let v: Vec<Pt> = pts.iter().map(|&(x, y)| Pt::new(X0 + x, Y0 + y)).collect();
+        Ring::from_points(&v, true)
+    }
+
+    #[test]
+    fn spikes_and_self_touching_rings_are_self_intersections() {
+        let cases: [(&str, &[(f64, f64)]); 4] = [
+            // Out 5 m along y = 5 and straight back.
+            (
+                "spike",
+                &[
+                    (0.0, 0.0),
+                    (10.0, 0.0),
+                    (10.0, 5.0),
+                    (15.0, 5.0),
+                    (10.0, 5.0),
+                    (10.0, 10.0),
+                    (0.0, 10.0),
+                ],
+            ),
+            // Out and back along the same side, past its end.
+            (
+                "backtrack",
+                &[(0.0, 0.0), (10.0, 0.0), (10.0, 10.0), (0.0, 10.0), (0.0, 15.0)],
+            ),
+            // Two squares drawn as one ring through their shared corner.
+            (
+                "bow at a vertex",
+                &[
+                    (0.0, 0.0),
+                    (10.0, 0.0),
+                    (10.0, 10.0),
+                    (20.0, 10.0),
+                    (20.0, 20.0),
+                    (10.0, 20.0),
+                    (10.0, 10.0),
+                    (0.0, 10.0),
+                ],
+            ),
+            // A corner pinched onto the opposite side.
+            (
+                "pinched",
+                &[
+                    (0.0, 0.0),
+                    (10.0, 0.0),
+                    (10.0, 10.0),
+                    (6.0, 10.0),
+                    (5.0, 0.0),
+                    (4.0, 10.0),
+                    (0.0, 10.0),
+                ],
+            ),
+        ];
+        for (name, pts) in cases {
+            let r = check(
+                &[ParcelInput {
+                    id: 1,
+                    ring: ring_of(pts),
+                }],
+                &[],
+                &no_labels(),
+            );
+            assert_eq!(r.count(IssueKind::SelfIntersection), 1, "{name}: {:?}", r.issues);
+        }
+        // An ordinary concave parcel, and one with a straight-through vertex, are not.
+        for pts in [
+            &[(0.0, 0.0), (10.0, 0.0), (10.0, 10.0), (5.0, 2.0), (0.0, 10.0)][..],
+            &[(0.0, 0.0), (5.0, 0.0), (10.0, 0.0), (10.0, 10.0), (0.0, 10.0)][..],
+        ] {
+            let r = check(
+                &[ParcelInput {
+                    id: 1,
+                    ring: ring_of(pts),
+                }],
+                &[],
+                &no_labels(),
+            );
+            assert!(r.is_clean(), "{:?}", r.issues);
+        }
+    }
+
+    #[test]
+    fn millimetre_rounded_t_junctions_on_slanted_sides_are_clean() {
+        // Survey coordinates come rounded to the millimetre. B and C meet in
+        // the middle of A's slanted side; their shared corner is rounded off
+        // the side by up to about 1.4 mm. None of that is a gap or overlap.
+        let r3 = |v: f64| (v * 1000.0).round() / 1000.0;
+        let mut seed = 12345u64;
+        let mut rnd = || {
+            seed = seed.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407);
+            (seed >> 11) as f64 / (1u64 << 53) as f64
+        };
+        for case in 0..2000 {
+            let (x0, y0) = (236_000.0 + rnd() * 1000.0, 817_000.0 + rnd() * 1000.0);
+            let ang = rnd() * std::f64::consts::FRAC_PI_2;
+            let len = 40.0 + rnd() * 60.0;
+            let (dx, dy) = (ang.cos() * len, ang.sin() * len);
+            let p = |x: f64, y: f64| Pt::new(r3(x), r3(y));
+            let (p0, p1) = (p(x0, y0), p(x0 + dx, y0 + dy));
+            let (nx, ny) = (dy / len * 30.0, -dx / len * 30.0);
+            let a = Ring::from_points(&[p0, p(p0.x + nx, p0.y + ny), p(p1.x + nx, p1.y + ny), p1], true);
+            let t = 0.3 + rnd() * 0.4;
+            let m = p(x0 + dx * t, y0 + dy * t);
+            let b = Ring::from_points(&[p0, m, p(m.x - nx, m.y - ny), p(p0.x - nx, p0.y - ny)], true);
+            let c = Ring::from_points(&[m, p1, p(p1.x - nx, p1.y - ny), p(m.x - nx, m.y - ny)], true);
+            let ps = [
+                ParcelInput { id: 1, ring: a },
+                ParcelInput { id: 2, ring: b },
+                ParcelInput { id: 3, ring: c },
+            ];
+            let r = check(&ps, &[], &no_labels());
+            assert!(r.is_clean(), "case {case}: {:?}", r.issues);
+        }
+    }
+
+    #[test]
+    fn an_arc_side_against_a_neighbours_chord_is_a_gap_or_an_overlap() {
+        use crate::geom::Vertex;
+        // A's east side is an arc with a 3 cm sagitta; B follows the chord.
+        let (s, c) = (0.03, 40.0);
+        let bulge = 2.0 * s / c;
+        let a = |b: f64| ParcelInput {
+            id: 1,
+            ring: Ring {
+                vertices: vec![
+                    Vertex::line(X0, Y0),
+                    Vertex {
+                        p: Pt::new(X0 + 20.0, Y0),
+                        bulge: b,
+                    },
+                    Vertex::line(X0 + 20.0, Y0 + c),
+                    Vertex::line(X0, Y0 + c),
+                ],
+                closed: true,
+            },
+        };
+        let b = rect(2, X0 + 20.0, Y0, 20.0, c);
+        // Walking north, a negative (clockwise) bulge swings west, into A
+        // and away from B: a 3 cm sliver between them.
+        let r = check(&[a(-bulge), b.clone()], &[], &no_labels());
+        assert_eq!(r.count(IssueKind::Gap), 1, "{:?}", r.issues);
+        assert!((r.issues[0].value - s).abs() < 1e-6, "{:?}", r.issues);
+        // Swinging east, into B: an overlap.
+        let r = check(&[a(bulge), b.clone()], &[], &no_labels());
+        assert_eq!(r.count(IssueKind::Overlap), 1, "{:?}", r.issues);
+        // Straight: clean.
+        assert!(check(&[a(0.0), b], &[], &no_labels()).is_clean());
+    }
+
+    #[test]
+    fn unusable_coordinates_are_reported_and_left_out() {
+        let mut huge = rect(3, X0 + 40.0, Y0, 10.0, 10.0);
+        huge.ring.vertices[2].p.x = 1e20;
+        let mut nan = rect(4, X0 + 60.0, Y0, 10.0, 10.0);
+        nan.ring.vertices[1].p.y = f64::NAN;
+        let mut inf = rect(5, X0 + 80.0, Y0, 10.0, 10.0);
+        inf.ring.vertices[0].p.x = f64::INFINITY;
+        let ps = [
+            rect(1, X0, Y0, 10.0, 10.0),
+            rect(2, X0 + 10.0, Y0, 10.0, 10.0),
+            huge,
+            nan,
+            inf,
+        ];
+        let labels = [label(1, X0 + 5.0, Y0 + 5.0, "1"), label(2, X0 + 15.0, Y0 + 5.0, "2")];
+        let r = check(&ps, &labels, &CheckConfig::default());
+        assert_eq!(r.count(IssueKind::BadCoordinates), 3, "{:?}", r.issues);
+        assert_eq!(r.issues.len(), 3, "{:?}", r.issues);
+        for i in &r.issues {
+            assert!(i.at.x.is_finite() && i.at.y.is_finite() && i.at.x.abs() < 1e7, "{i:?}");
+        }
+    }
+
+    #[test]
+    fn a_copy_with_an_extra_straight_vertex_is_a_duplicate() {
+        let a = rect(1, X0, Y0, 10.0, 10.0);
+        let mut b = rect(2, X0, Y0, 10.0, 10.0);
+        b.ring.vertices.insert(1, crate::geom::Vertex::line(X0 + 4.0, Y0));
+        // Drawn the other way round and starting elsewhere.
+        b.ring.vertices.reverse();
+        b.ring.vertices.rotate_left(2);
+        let r = check(&[a.clone(), b], &[], &no_labels());
+        assert_eq!(r.count(IssueKind::DuplicateParcel), 1, "{:?}", r.issues);
+        assert_eq!(r.count(IssueKind::Overlap), 0, "{:?}", r.issues);
+        // A bowtie on the same four corners is not a copy of the square.
+        let bow = ParcelInput {
+            id: 3,
+            ring: ring_of(&[(0.0, 0.0), (10.0, 10.0), (10.0, 0.0), (0.0, 10.0)]),
+        };
+        let r = check(&[a, bow], &[], &no_labels());
+        assert_eq!(r.count(IssueKind::DuplicateParcel), 0, "{:?}", r.issues);
     }
 }

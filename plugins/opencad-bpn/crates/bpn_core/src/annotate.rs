@@ -5,7 +5,7 @@
 //! plugin turns them into TEXT entities. Rotations are kept readable: text is
 //! never upside down, whatever the direction the boundary was drawn in.
 
-use crate::geom::{interior_point, polygon_signed_area, segment_length, Pt, Ring};
+use crate::geom::{interior_point, point_in_polygon, polygon_signed_area, segment_length, Pt, Ring};
 use std::f64::consts::PI;
 
 /// A piece of text to place.
@@ -95,13 +95,21 @@ pub fn corner_order(ring: &Ring) -> Vec<usize> {
 /// corner, so that where neighbours share a corner every number stays in its
 /// own parcel. `offset` is how far the number's centre keeps from both sides;
 /// at a sharp corner it moves further in (at most three times `offset`).
-/// Sides that are arcs are followed by their tangent at the corner.
+/// Sides that are arcs are followed by their tangent at the corner. Where
+/// the parcel is too narrow for that (a footpath or ditch strip), the number
+/// comes closer to its corner, step by step, until it is inside.
 pub fn corner_labels(ring: &Ring, first_number: u32, offset: f64) -> Vec<Placement> {
     let pts = ring.points();
     let n = pts.len();
     if n < 3 {
         return Vec::new();
     }
+    // The outline with its arcs, to test where a number lands.
+    let outline = Ring {
+        vertices: ring.vertices.clone(),
+        closed: true,
+    }
+    .densify(offset.abs().max(1e-6) * 0.01);
     let ccw = polygon_signed_area(&pts) >= 0.0;
     let unit = |d: Pt| d.scale(1.0 / d.len().max(1e-12));
     // Turn a direction by `a` radians, counter-clockwise.
@@ -140,8 +148,14 @@ pub fn corner_labels(ring: &Ring, first_number: u32, offset: f64) -> Vec<Placeme
             } else {
                 offset
             };
+            // Halve the distance until the number is inside; at the last
+            // step it sits a sixteenth of the way in, against its corner.
+            let at = (0..5)
+                .map(|step| p.add(b.scale(along / f64::from(1u32 << step))))
+                .find(|q| point_in_polygon(*q, &outline))
+                .unwrap_or_else(|| p.add(b.scale(along / 16.0)));
             Placement {
-                at: p.add(b.scale(along)),
+                at,
                 rotation: 0.0,
                 text: (first_number + k as u32).to_string(),
             }
@@ -159,21 +173,30 @@ pub struct CoordRow {
     pub side: f64,
 }
 
-/// The coordinate table of a parcel, in [`corner_order`].
+/// The coordinate table of a parcel, in [`corner_order`]. A side that is an
+/// arc is given as the arc's length, as BPNDIM writes it.
 pub fn coordinate_rows(ring: &Ring, first_number: u32) -> Vec<CoordRow> {
     let order = corner_order(ring);
     let n = order.len();
+    let m = ring.vertices.len();
     order
         .iter()
         .enumerate()
         .map(|(k, &i)| {
+            let j = order[(k + 1) % n];
             let p = ring.vertices[i].p;
-            let q = ring.vertices[order[(k + 1) % n]].p;
+            let q = ring.vertices[j].p;
+            // The side's bulge is stored on whichever end it starts from.
+            let bulge = if (i + 1) % m == j {
+                ring.vertices[i].bulge
+            } else {
+                ring.vertices[j].bulge
+            };
             CoordRow {
                 number: first_number + k as u32,
                 x: p.x,
                 y: p.y,
-                side: p.dist(q),
+                side: segment_length(p, q, bulge),
             }
         })
         .collect()
@@ -341,5 +364,74 @@ mod tests {
         assert!((readable_angle(PI) - 0.0).abs() < 1e-12);
         assert!((readable_angle(-PI / 2.0) - PI / 2.0).abs() < 1e-12);
         assert!((readable_angle(3.0 * PI / 4.0) + PI / 4.0).abs() < 1e-12);
+    }
+
+    #[test]
+    fn corner_numbers_stay_inside_a_narrow_strip() {
+        // A footpath 0.8 m wide and 30 m long: narrower than twice the
+        // 1.2 m offset.
+        for cw in [true, false] {
+            let mut pts = vec![
+                Pt::new(236_000.0, 817_000.0),
+                Pt::new(236_030.0, 817_000.0),
+                Pt::new(236_030.0, 817_000.8),
+                Pt::new(236_000.0, 817_000.8),
+            ];
+            if cw {
+                pts.reverse();
+            }
+            let ring = Ring::from_points(&pts, true);
+            let labels = corner_labels(&ring, 1, 1.2);
+            assert_eq!(labels.len(), 4);
+            for l in &labels {
+                assert!(point_in_polygon(l.at, &pts), "{} at {:?} is outside", l.text, l.at);
+            }
+        }
+        // A wide parcel keeps the full offset.
+        let ring = rect(true);
+        let pts = ring.points();
+        for l in corner_labels(&ring, 1, 1.2) {
+            let d = pts.iter().map(|p| p.dist(l.at)).fold(f64::INFINITY, f64::min);
+            assert!((d - 1.2 * std::f64::consts::SQRT_2).abs() < 1e-9, "{d}");
+        }
+    }
+
+    #[test]
+    fn table_gives_an_arc_side_its_arc_length() {
+        use crate::geom::Vertex;
+        // A semicircle of radius 5 on the south side, walked both ways.
+        let ccw = Ring {
+            vertices: vec![
+                Vertex {
+                    p: Pt::new(10.0, 0.0),
+                    bulge: 0.0,
+                },
+                Vertex::line(10.0, 10.0),
+                Vertex {
+                    p: Pt::new(0.0, 10.0),
+                    bulge: 0.0,
+                },
+                Vertex {
+                    p: Pt::new(0.0, 0.0),
+                    bulge: 1.0,
+                },
+            ],
+            closed: true,
+        };
+        let half_circle = 5.0 * std::f64::consts::PI;
+        let mut cw = ccw.clone();
+        cw.vertices.reverse();
+        // Reversed travel: the arc's bulge moves to its other end and flips.
+        for v in cw.vertices.iter_mut() {
+            v.bulge = 0.0;
+        }
+        cw.vertices[3].bulge = -1.0; // (10,0) -> (0,0), closing the ring
+        for ring in [ccw, cw] {
+            let rows = coordinate_rows(&ring, 1);
+            let sides: Vec<f64> = rows.iter().map(|r| r.side).collect();
+            assert!(sides.iter().any(|s| (s - half_circle).abs() < 1e-9), "{sides:?}");
+            let total: f64 = sides.iter().sum();
+            assert!((total - (30.0 + half_circle)).abs() < 1e-9, "{sides:?}");
+        }
     }
 }

@@ -205,7 +205,9 @@ without code where noted.
   north to south then west to east. Set with `BPNNIB prefix width`.
 - **Corner numbering**: clockwise from the northernmost (then westernmost)
   corner, starting at 1 for each parcel.
-- **Tolerances**: points within 0.5 mm are the same point; a corner within
+- **Tolerances**: points within 2 mm are the same point, and a corner within
+  2 mm of a neighbour's side is on it (survey coordinates rounded to the
+  millimetre put a corner up to about 1.4 mm off a slanted side); a corner within
   5 cm of a neighbour's boundary but not on it is a gap/sliver; parcels under
   0.01 m² are degenerate. Change with `BPNSET EPS` / `BPNSET GAP_TOL`.
 - **Number format**: decimal comma and 2 decimals for lengths and areas,

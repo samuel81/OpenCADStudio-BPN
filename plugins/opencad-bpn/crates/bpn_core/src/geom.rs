@@ -158,11 +158,14 @@ impl Ring {
         (keep, closed)
     }
 
-    /// The ring with repeated vertices removed (see [`Ring::dedupe_plan`]);
-    /// open rings stay open. Annotation works on this, so a closing vertex
-    /// drawn on top of the first is not numbered or measured twice.
+    /// The ring with repeated vertices removed (see [`Ring::dedupe_plan`]).
+    /// An open ring whose last vertex lies on its first (within `eps`) is
+    /// closed, dropping that repeated vertex; other open rings stay open.
+    /// Annotation works on this, so a closing vertex drawn on top of the
+    /// first is not numbered or measured twice, whether or not the polyline
+    /// was closed.
     pub fn simplified(&self, eps: f64) -> Ring {
-        let (keep, closed) = self.dedupe_plan(eps, 0.0);
+        let (keep, closed) = self.dedupe_plan(eps, eps);
         Ring {
             vertices: keep
                 .into_iter()
@@ -269,6 +272,18 @@ pub fn segment_length(a: Pt, b: Pt, bulge: f64) -> f64 {
     let theta = 4.0 * bulge.atan();
     let r = c / (2.0 * (theta / 2.0).sin().abs());
     r * theta.abs()
+}
+
+/// The middle of the arc a→b (the chord's middle when `bulge` is 0). The
+/// sagitta is bulge × chord / 2, and a positive (counter-clockwise) bulge
+/// swings to the right of travel.
+pub fn arc_midpoint(a: Pt, b: Pt, bulge: f64) -> Pt {
+    let mid = a.lerp(b, 0.5);
+    let d = b.sub(a);
+    if bulge == 0.0 || d.len() == 0.0 {
+        return mid;
+    }
+    mid.add(Pt::new(d.y, -d.x).scale(bulge / 2.0))
 }
 
 /// Signed area between the chord a→b and its arc.
@@ -576,5 +591,49 @@ mod tests {
             false,
         );
         assert!((ring.closure_gap() - 0.003).abs() < 1e-12);
+    }
+
+    #[test]
+    fn arc_midpoint_is_on_the_arc() {
+        for bulge in [1.0, -1.0, 0.3, -0.3, 2.5, -0.01] {
+            let (a, b) = (Pt::new(800_000.0, 1_900_000.0), Pt::new(800_040.0, 1_900_010.0));
+            let m = arc_midpoint(a, b, bulge);
+            // On the arc: halfway along it, the densified arc passes through it.
+            let mut pts = vec![a];
+            pts.extend(arc_points(a, b, bulge, 1e-6));
+            pts.push(b);
+            let near = pts
+                .windows(2)
+                .map(|w| dist_point_segment(m, w[0], w[1]))
+                .fold(f64::INFINITY, f64::min);
+            assert!(near < 1e-5, "bulge {bulge}: {near}");
+            let first = segment_length(a, m, (bulge.atan() / 2.0).tan());
+            assert!(
+                (first - segment_length(a, b, bulge) / 2.0).abs() < 1e-6,
+                "bulge {bulge}"
+            );
+        }
+        assert_eq!(
+            arc_midpoint(Pt::new(0.0, 0.0), Pt::new(2.0, 0.0), 0.0),
+            Pt::new(1.0, 0.0)
+        );
+    }
+
+    #[test]
+    fn simplified_closes_an_open_ring_drawn_back_onto_its_start() {
+        let pts = [
+            Pt::new(0.0, 0.0),
+            Pt::new(5.0, 0.0),
+            Pt::new(5.0, 5.0),
+            Pt::new(0.0, 5.0),
+            Pt::new(0.0, 0.0),
+        ];
+        let r = Ring::from_points(&pts, false).simplified(0.001);
+        assert!(r.closed);
+        assert_eq!(r.vertices.len(), 4);
+        // Ends that do not meet stay open.
+        let r = Ring::from_points(&pts[..4], false).simplified(0.001);
+        assert!(!r.closed);
+        assert_eq!(r.vertices.len(), 4);
     }
 }

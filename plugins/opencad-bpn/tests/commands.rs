@@ -1025,3 +1025,152 @@ fn keys_fill_only_free_keys_and_missing_aliases_and_come_out_again() {
     assert!(!h.errors.is_empty());
     std::fs::remove_dir_all(&dir).ok();
 }
+
+#[test]
+fn an_open_polyline_drawn_back_to_its_start_is_numbered_once_per_corner() {
+    let mut h = TestHost::default();
+    h.add_parcel(
+        &[
+            (236000.0, 817000.0),
+            (236020.0, 817000.0),
+            (236020.0, 817010.0),
+            (236000.0, 817010.0),
+            (236000.0, 817000.0),
+        ],
+        false,
+    );
+    h.run("BPNNOTITIK");
+    let mut numbers = h.texts_on("BPN_NO_TITIK");
+    numbers.sort();
+    assert_eq!(numbers, vec!["1", "2", "3", "4"]);
+    assert_eq!(h.count_on("BPN_TITIK_BATAS"), 4);
+}
+
+/// A closed polyline on the parcel layer drawn with a -Z extrusion, as
+/// mirrored drawings have it: its object x runs west, so the plan's corners
+/// are stored with x negated.
+fn add_mirrored_parcel(h: &mut TestHost, plan: &[(f64, f64)]) -> Handle {
+    let mut p = LwPolyline::from_points(plan.iter().map(|(x, y)| Vector2::new(-*x, *y)).collect());
+    p.is_closed = true;
+    p.normal = Vector3::new(0.0, 0.0, -1.0);
+    p.common.layer = "BPN_BIDANG".into();
+    h.add_entity(EntityType::LwPolyline(p))
+}
+
+#[test]
+fn a_mirrored_polyline_is_checked_where_it_is_drawn() {
+    let mut h = TestHost::default();
+    h.add_parcel(
+        &[
+            (236000.0, 817000.0),
+            (236020.0, 817000.0),
+            (236020.0, 817010.0),
+            (236000.0, 817010.0),
+        ],
+        true,
+    );
+    add_mirrored_parcel(
+        &mut h,
+        &[
+            (236020.0, 817000.0),
+            (236040.0, 817000.0),
+            (236040.0, 817010.0),
+            (236020.0, 817010.0),
+        ],
+    );
+    h.add_nib((236008.0, 817004.0), "317101000100001");
+    h.add_nib((236028.0, 817004.0), "317101000100002");
+    h.run("BPNCHECK");
+    assert!(h.said("Clean"), "{:?} {:?}", h.out, h.errors);
+    // Overlapping its neighbour by a metre is found.
+    let mut h2 = TestHost::default();
+    h2.add_parcel(
+        &[
+            (236000.0, 817000.0),
+            (236020.0, 817000.0),
+            (236020.0, 817010.0),
+            (236000.0, 817010.0),
+        ],
+        true,
+    );
+    add_mirrored_parcel(
+        &mut h2,
+        &[
+            (236019.0, 817000.0),
+            (236040.0, 817000.0),
+            (236040.0, 817010.0),
+            (236019.0, 817010.0),
+        ],
+    );
+    h2.run("BPNCHECK");
+    assert!(!h2.said("Clean"), "{:?}", h2.out);
+}
+
+#[test]
+fn rezone_moves_mirrored_polylines_and_keeps_arcs_on_their_corners() {
+    use bpn_core::tm3::{rezone, Tm3Zone};
+    use ocs_plugin_api::host::acadrust::entities::Arc;
+    let mut h = TestHost::default();
+    h.run("BPNZONE 48.2");
+    // On 48.2's central meridian, where 49.1's grid is about 1.4 mm in a
+    // metre larger: a 30 m arc would miss its corners by 4 cm if its radius
+    // stayed.
+    let (cx, cy) = (200_000.0, 817_000.0);
+    let mut arc = Arc::new();
+    arc.center = Vector3::new(cx, cy, 0.0);
+    arc.radius = 30.0;
+    arc.start_angle = 0.0;
+    arc.end_angle = std::f64::consts::FRAC_PI_2;
+    h.add_entity(EntityType::Arc(arc));
+    h.add_parcel(&[(cx + 30.0, cy), (cx + 40.0, cy + 40.0), (cx, cy + 30.0)], false);
+    let plan = [
+        (236020.0, 817000.0),
+        (236040.0, 817000.0),
+        (236040.0, 817010.0),
+        (236020.0, 817010.0),
+    ];
+    add_mirrored_parcel(&mut h, &plan);
+
+    h.run("BPNREZONE 49.1");
+    assert!(h.said("whole drawing"), "{:?} {:?}", h.out, h.errors);
+    let (from, to) = (Tm3Zone::new(48, 2).unwrap(), Tm3Zone::new(49, 1).unwrap());
+    let arc = h
+        .doc
+        .entities()
+        .find_map(|e| match e {
+            EntityType::Arc(a) => Some(a.clone()),
+            _ => None,
+        })
+        .unwrap();
+    let rings: Vec<_> = h.doc.entities().filter_map(opencad_bpn::doc::ring_of).collect();
+    let open = rings.iter().find(|r| !r.closed).unwrap();
+    let ends = [
+        Pt::new(
+            arc.center.x + arc.radius * arc.start_angle.cos(),
+            arc.center.y + arc.radius * arc.start_angle.sin(),
+        ),
+        Pt::new(
+            arc.center.x + arc.radius * arc.end_angle.cos(),
+            arc.center.y + arc.radius * arc.end_angle.sin(),
+        ),
+    ];
+    assert!(
+        ends[0].dist(open.vertices[0].p) < 0.0005,
+        "{:?} {:?}",
+        ends[0],
+        open.vertices[0].p
+    );
+    assert!(
+        ends[1].dist(open.vertices[2].p) < 0.0005,
+        "{:?} {:?}",
+        ends[1],
+        open.vertices[2].p
+    );
+    assert!(arc.radius > 30.03, "{}", arc.radius);
+
+    let mirrored = rings.iter().find(|r| r.closed).unwrap();
+    for (v, (x, y)) in mirrored.vertices.iter().zip(plan) {
+        let (e, n) = rezone(from, to, x, y);
+        assert!(v.p.dist(Pt::new(e, n)) < 1e-6, "{:?} vs {e} {n}", v.p);
+    }
+}
