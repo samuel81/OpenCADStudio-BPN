@@ -63,13 +63,21 @@ fi
 echo "Staged $stage"
 
 if [[ $install == 1 ]]; then
-  if [[ -n ${OCS_PLUGINS_DIR:-} ]]; then
+  # The folder OpenCADStudio reads, found the way it finds it: a variable
+  # that is set counts even when empty.
+  if [[ -n ${OCS_PLUGINS_DIR+set} ]]; then
+    [[ -n $OCS_PLUGINS_DIR ]] || { echo "OCS_PLUGINS_DIR is set but empty, so OpenCADStudio loads no plugins; unset it or name a folder" >&2; exit 1; }
     dest="$OCS_PLUGINS_DIR"
   else
     case "$(uname -s)" in
       Darwin) dest="$HOME/Library/Application Support/OpenCADStudio/plugins" ;;
       MINGW*|MSYS*|CYGWIN*) dest="$(cygpath -u "$APPDATA")/OpenCADStudio/plugins" ;;
-      *) dest="${XDG_CONFIG_HOME:-$HOME/.config}/OpenCADStudio/plugins" ;;
+      *)
+        if [[ -n ${XDG_CONFIG_HOME+set} && -z $XDG_CONFIG_HOME ]]; then
+          echo "XDG_CONFIG_HOME is set but empty, so OpenCADStudio looks in OpenCADStudio/plugins under the folder it is started from; unset it or name a folder" >&2
+          exit 1
+        fi
+        dest="${XDG_CONFIG_HOME:-$HOME/.config}/OpenCADStudio/plugins" ;;
     esac
   fi
   mkdir -p "$dest"

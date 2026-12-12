@@ -21,7 +21,7 @@ are never changed.
 | Command | What it does |
 |---|---|
 | `BPNCLASSIC [BLACK]` | Classic AutoCAD look: menu bar and toolbars (no ribbon), dark model space, full-screen crosshair, no dynamic input, snaps END MID CEN NODE INT PERP, decimal metres to 3 places, angles in d°m's". `WSCURRENT RIBBON` brings the ribbon back. |
-| `BPNKEYS [APPLY [ALL]\|REMOVE]` | AutoCAD's keyboard. `BPNKEYS` lists which AutoCAD Ctrl/F keys and command aliases are already set. `APPLY` sets the free Ctrl keys through OpenCADStudio's own shortcut table and adds the missing aliases to its `ocad.pgp`; keys bound to something else are kept unless you say `APPLY ALL`. `REMOVE` takes back exactly what it added. See [AutoCAD keys and aliases](#autocad-keys-and-aliases). |
+| `BPNKEYS [APPLY [ALL]\|REMOVE]` | AutoCAD's keyboard. `BPNKEYS` lists which AutoCAD Ctrl/F keys and command aliases are already set. `APPLY` sets the free Ctrl keys through OpenCADStudio's own shortcut table and adds the missing aliases to its `ocad.pgp`; keys bound to something else are kept unless you say `APPLY ALL`. `REMOVE` takes back exactly what it added, and nothing you set yourself. See [AutoCAD keys and aliases](#autocad-keys-and-aliases). |
 | `BPNZONE [zone\|LIST]` | Sets the drawing's TM-3 zone (46.2 … 54.1), stores it in the drawing and sets its geolocation (EPSG 23830–23845). |
 | `BPNSET [key value]` | Shows or changes settings: `TEXT_HEIGHT`, `DECIMALS`, `DECIMAL_COMMA`, `GAP_TOL`, `EPS`, `NIB_PREFIX`, `NIB_WIDTH`, `LABEL_LATLON`, `ZONE`. Settings are saved in the drawing. |
 | `BPNLAYERS [file.csv]` | Creates the BPN layers. A CSV (`examples/layers-template.csv`) renames them to your office standard. |
@@ -158,22 +158,28 @@ has commands for:
   Manager, Ctrl+8 QuickCalc, Ctrl+B snap, Ctrl+D dynamic UCS, Ctrl+E isoplane,
   Ctrl+G grid, Ctrl+J and Ctrl+M Enter, Ctrl+L ortho, Ctrl+U polar,
   Ctrl+Shift+P Quick Properties. They are saved with OpenCADStudio's own
-  settings (the same as `SHORTCUTS SET`) and work straight away. Ctrl+F stays
-  Find, as OpenCADStudio has it; `BPNKEYS APPLY ALL` makes it object snap as
-  in AutoCAD.
-- **Aliases:** 44 AutoCAD aliases OpenCADStudio lacks, among them `DTEXT`,
-  `-LA`, `-H`, `-T`, `-I`, `3P`, `LS`, `DC`, `MREDO` and `SE`. They are added
-  to the end of your `ocad.pgp`, each line marked `; BPNKEYS`, after a backup
-  to `ocad.pgp.bak`. They work the next time OpenCADStudio starts. Aliases
-  you already have are never changed.
+  settings (the same as `SHORTCUTS SET`) and work straight away. Only keys
+  with nothing on them are set: a key you bound yourself, and one of
+  OpenCADStudio's own keys you cleared, are kept. Ctrl+F stays Find, as
+  OpenCADStudio has it; `BPNKEYS APPLY ALL` makes it object snap as in
+  AutoCAD, and gives the kept keys AutoCAD's meaning too.
+- **Aliases:** 45 AutoCAD aliases OpenCADStudio lacks, among them `DTEXT`,
+  `-LA`, `-H`, `-T`, `-I`, `3P`, `LS`, `DC`, `MREDO`, `SE` and `XB`. They are
+  added to the end of your `ocad.pgp`, each line marked `; BPNKEYS`. The
+  first time, the file as it was is copied to `ocad.pgp.bpnkeys-bak`; a later
+  APPLY keeps that copy. They work the next time OpenCADStudio starts.
+  Aliases you already have are never changed.
 
-`BPNKEYS REMOVE` clears the keys it set (and gives Ctrl+F back to Find) and
-takes its lines out of `ocad.pgp`.
+What APPLY changed is written to `bpnkeys.json` in the same folder.
+`BPNKEYS REMOVE` uses it to put each key back as it was before APPLY (Ctrl+F
+back to Find, your own key back if APPLY ALL replaced it), skips any key you
+changed since, and takes the added aliases out of `ocad.pgp`, also after
+OpenCADStudio has saved the file again without the marks.
 
 Not covered, because OpenCADStudio has no such command yet: Ctrl+6
 (dbConnect), Ctrl+7 (Markup Set Manager), Ctrl+T (tablet), Ctrl+Shift+H
 (hide palettes), Ctrl+Shift+I (infer constraints), and the commands CHANGE,
-XBIND, MATCHCELL, RECOVER, REINIT, CUSTOMIZE, TIME, STATUS, DDVPOINT,
+MATCHCELL, RECOVER, REINIT, CUSTOMIZE, TIME, STATUS, DDVPOINT,
 DDGRIPS and UCSMAN, with their aliases.
 
 ## ECW, JPEG 2000 and MrSID basemaps

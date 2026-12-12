@@ -60,7 +60,10 @@ pub const KEYS: &[(&str, &str)] = &[
     ("DECIMAL_COMMA", "ON writes 12,34; OFF writes 12.34 (default ON)"),
     ("GAP_TOL", "gap/sliver tolerance in metres (default 0.05)"),
     ("EPS", "coincidence tolerance in metres (default 0.0005)"),
-    ("NIB_PREFIX", "area code digits that start every new NIB"),
+    (
+        "NIB_PREFIX",
+        "area code digits that start every new NIB (NONE clears it)",
+    ),
     ("NIB_WIDTH", "digits in the NIB running number (default 5)"),
     ("LABEL_LATLON", "ON adds latitude/longitude to BPNLABEL (default OFF)"),
 ];
@@ -127,12 +130,22 @@ impl Settings {
                 Ok(format!("Coincidence tolerance {v} m"))
             }
             "NIB_PREFIX" => {
+                // NONE or "" clears it.
+                let value = if value.eq_ignore_ascii_case("NONE") || value == "\"\"" || value == "''" {
+                    ""
+                } else {
+                    value
+                };
                 let digits: String = value.chars().filter(|c| c.is_ascii_digit()).collect();
                 if digits.is_empty() && !value.is_empty() {
                     return Err("NIB_PREFIX needs digits".into());
                 }
                 self.nib_prefix = digits.clone();
-                Ok(format!("NIB prefix '{digits}'"))
+                if digits.is_empty() {
+                    Ok("NIB prefix cleared".into())
+                } else {
+                    Ok(format!("NIB prefix '{digits}'"))
+                }
             }
             "NIB_WIDTH" => {
                 let v = value
@@ -282,6 +295,20 @@ mod tests {
         assert_eq!(back, s);
         assert_eq!(back.nib_prefix, "100501");
         assert_eq!(back.layers().name(bpn_core::layers::LayerRole::Parcel), "PERSIL");
+    }
+
+    #[test]
+    fn nib_prefix_can_be_cleared() {
+        let mut s = Settings::default();
+        s.set("nib_prefix", "100501").unwrap();
+        for clear in ["NONE", "none", "\"\"", "''"] {
+            s.set("nib_prefix", "100501").unwrap();
+            assert_eq!(s.set("nib_prefix", clear).unwrap(), "NIB prefix cleared");
+            assert_eq!(s.nib_prefix, "");
+            let back = Settings::from_entries(s.to_entries().iter().map(String::as_str));
+            assert_eq!(back.nib_prefix, "");
+        }
+        assert!(s.set("nib_prefix", "abc").is_err());
     }
 
     #[test]

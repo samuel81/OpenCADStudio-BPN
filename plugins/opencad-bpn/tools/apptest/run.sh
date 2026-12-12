@@ -167,6 +167,10 @@ run shpmix "$W/shp/blank.dxf"
 # 8. AutoCAD keys and aliases: list, apply, then a fresh start that uses them
 cfgdir="$W/cfg/OpenCADStudio"
 [[ -f $cfgdir/ocad.pgp && -f $cfgdir/settings.json ]] || { echo "FAIL: the host wrote no ocad.pgp/settings.json"; exit 1; }
+# The user's own keys first: Ctrl+B bound to snap by hand, and the host's own
+# Ctrl+Q cleared. BPNKEYS must leave both as they are.
+{ echo "SHORTCUTS SET CTRL+B SNAP"; echo "SHORTCUTS CLEAR CTRL+Q"; save userkeys; } >"$W/userkeys.scr"
+run userkeys "$W/shp/blank.dxf"
 cp "$cfgdir/ocad.pgp" "$W/ocad.pgp.before"
 cp "$cfgdir/settings.json" "$W/settings.json.before"
 { echo "BPNKEYS"; echo "BPNKEYS APPLY"; echo "BPNKEYS"; save keys; } >"$W/keys.scr"
@@ -188,10 +192,13 @@ $(save aliases)
 SCR
 run aliases "$W/shp/blank.dxf"
 cp "$cfgdir/ocad.pgp" "$W/ocad.pgp.restarted"
+cp "$cfgdir/bpnkeys.json" "$W/bpnkeys.json.applied"
 { echo "BPNKEYS REMOVE"; save keys_removed; } >"$W/keys_removed.scr"
 run keys_removed "$W/shp/blank.dxf"
 cp "$cfgdir/ocad.pgp" "$W/ocad.pgp.removed"
 cp "$cfgdir/settings.json" "$W/settings.json.removed"
+cp "$cfgdir/bpnkeys.json" "$W/bpnkeys.json.removed"
+cp "$cfgdir/ocad.pgp.bpnkeys-bak" "$W/ocad.pgp.bpnkeys-bak"
 
 python3 "$here/check.py" "$W"
 python3 "$here/check_shp.py" "$W"
