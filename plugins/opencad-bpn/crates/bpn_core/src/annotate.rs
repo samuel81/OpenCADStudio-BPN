@@ -91,7 +91,11 @@ pub fn corner_order(ring: &Ring) -> Vec<usize> {
         .collect()
 }
 
-/// Corner numbers, placed `offset` outside each corner along the bisector.
+/// Corner numbers, placed just inside the parcel along the bisector of each
+/// corner, so that where neighbours share a corner every number stays in its
+/// own parcel. `offset` is how far the number's centre keeps from both sides;
+/// at a sharp corner it moves further in (at most three times `offset`).
+/// Sides that are arcs are followed by their tangent at the corner.
 pub fn corner_labels(ring: &Ring, first_number: u32, offset: f64) -> Vec<Placement> {
     let pts = ring.points();
     let n = pts.len();
@@ -99,32 +103,45 @@ pub fn corner_labels(ring: &Ring, first_number: u32, offset: f64) -> Vec<Placeme
         return Vec::new();
     }
     let ccw = polygon_signed_area(&pts) >= 0.0;
+    let unit = |d: Pt| d.scale(1.0 / d.len().max(1e-12));
+    // Turn a direction by `a` radians, counter-clockwise.
+    let turn = |d: Pt, a: f64| Pt::new(d.x * a.cos() - d.y * a.sin(), d.x * a.sin() + d.y * a.cos());
     corner_order(ring)
         .into_iter()
         .enumerate()
         .map(|(k, i)| {
             let p = pts[i];
-            let prev = pts[(i + n - 1) % n];
+            let ip = (i + n - 1) % n;
+            let prev = pts[ip];
             let next = pts[(i + 1) % n];
-            let u = p.sub(prev);
-            let v = next.sub(p);
-            let un = u.scale(1.0 / u.len().max(1e-12));
-            let vn = v.scale(1.0 / v.len().max(1e-12));
-            // Outward normals of the two sides; their sum is the bisector.
-            let on = |d: Pt| {
+            // Directions of travel into and out of the corner. An arc with
+            // bulge b leaves its start turned by -2·atan(b) from its chord
+            // and arrives turned by +2·atan(b).
+            let u = turn(unit(p.sub(prev)), 2.0 * ring.vertices[ip].bulge.atan());
+            let v = turn(unit(next.sub(p)), -2.0 * ring.vertices[i].bulge.atan());
+            // Inward normals of the two sides; their sum is the bisector.
+            let inward = |d: Pt| {
                 if ccw {
-                    Pt::new(d.y, -d.x)
-                } else {
                     Pt::new(-d.y, d.x)
+                } else {
+                    Pt::new(d.y, -d.x)
                 }
             };
-            let mut b = on(un).add(on(vn));
+            let mut b = inward(u).add(inward(v));
             if b.len() < 1e-9 {
-                b = on(un);
+                // The sides turn straight back: step in from the first one.
+                b = inward(u);
             }
-            let b = b.scale(1.0 / b.len());
+            let b = unit(b);
+            // Distance along the bisector that keeps `offset` from each side.
+            let half = b.cross(u.scale(-1.0)).abs().max(b.cross(v).abs());
+            let along = if half > 1e-9 {
+                (offset / half).min(offset * 3.0)
+            } else {
+                offset
+            };
             Placement {
-                at: p.add(b.scale(offset)),
+                at: p.add(b.scale(along)),
                 rotation: 0.0,
                 text: (first_number + k as u32).to_string(),
             }
@@ -206,6 +223,7 @@ pub fn area_label(ring: &Ring, decimals: usize, comma: bool, sagitta: f64) -> Op
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::geom::point_in_polygon;
 
     fn rect(cw: bool) -> Ring {
         let mut pts = vec![
@@ -247,9 +265,58 @@ mod tests {
             assert_eq!(rows[0].side, 10.0);
             assert_eq!(rows[1].side, 20.0);
             let labels = corner_labels(&ring, 1, 1.0);
-            assert_eq!(labels[0].text, "1");
-            assert!(labels[0].at.x < 0.0 && labels[0].at.y > 20.0, "outside the NW corner");
+            let want = [("1", 1.0, 19.0), ("2", 9.0, 19.0), ("3", 9.0, 1.0), ("4", 1.0, 1.0)];
+            assert_eq!(labels.len(), 4);
+            for (l, (t, x, y)) in labels.iter().zip(want) {
+                assert_eq!(l.text, t);
+                assert!(
+                    (l.at.x - x).abs() < 1e-9 && (l.at.y - y).abs() < 1e-9,
+                    "inside corner {t}, cw={cw}: {:?}",
+                    l.at
+                );
+            }
         }
+    }
+
+    #[test]
+    fn corner_numbers_stay_inside_arcs_and_sharp_corners() {
+        use crate::geom::Vertex;
+        // A 10 x 10 square whose east side is a half circle bulging east.
+        let mut verts = vec![
+            Vertex::line(0.0, 0.0),
+            Vertex::line(10.0, 0.0),
+            Vertex::line(10.0, 10.0),
+            Vertex::line(0.0, 10.0),
+        ];
+        verts[1].bulge = 1.0;
+        let ring = Ring {
+            vertices: verts,
+            closed: true,
+        };
+        let labels = corner_labels(&ring, 1, 1.0);
+        // Corner (10, 0): the arc leaves heading east, so the corner is
+        // straight and its number sits 1 north of it.
+        let se = labels.iter().find(|l| l.text == "3").unwrap();
+        assert!(
+            (se.at.x - 10.0).abs() < 1e-9 && (se.at.y - 1.0).abs() < 1e-9,
+            "{:?}",
+            se.at
+        );
+        let poly = ring.densify(0.001);
+        for l in &labels {
+            assert!(point_in_polygon(l.at, &poly), "{} at {:?} is outside", l.text, l.at);
+        }
+        // A thin wedge: its sharp tip's number moves in, but no more than 3x.
+        let wedge = Ring::from_points(&[Pt::new(0.0, 0.0), Pt::new(20.0, -1.0), Pt::new(20.0, 1.0)], true);
+        let poly = wedge.densify(0.001);
+        for l in corner_labels(&wedge, 1, 0.5) {
+            assert!(point_in_polygon(l.at, &poly), "{} at {:?}", l.text, l.at);
+        }
+        let tip = corner_labels(&wedge, 1, 0.5)
+            .into_iter()
+            .find(|l| l.at.x < 10.0)
+            .unwrap();
+        assert!((tip.at.x - 1.5).abs() < 1e-9 && tip.at.y.abs() < 1e-9, "{:?}", tip.at);
     }
 
     #[test]

@@ -56,19 +56,92 @@ pub fn ring_of(e: &EntityType) -> Option<Ring> {
     }
 }
 
-/// Text of a TEXT or MTEXT entity, with the point a reader would call its
-/// position (alignment point for aligned TEXT).
+/// Text of a TEXT or MTEXT entity and the middle of where it is drawn, the
+/// point that decides which parcel a label sits in.
+///
+/// Fonts are not measured: a character is taken as 0.6 of the text height
+/// wide (narrow survey fonts run 0.5 to 0.8), which is close enough to put
+/// the point inside the label rather than at one of its ends.
 pub fn text_of(e: &EntityType) -> Option<(Pt, String)> {
     match e {
         EntityType::Text(t) => {
-            let p = match (t.horizontal_alignment, t.vertical_alignment, t.alignment_point) {
-                (TextHorizontalAlignment::Left, TextVerticalAlignment::Baseline, _) | (_, _, None) => t.insertion_point,
-                (_, _, Some(a)) => a,
+            let plain = bpn_core::nib::strip_mtext_codes(&t.value);
+            let chars = plain.chars().count().max(1) as f64;
+            let h = t.height.abs().max(1e-9);
+            let width_factor = if t.width_factor > 0.0 { t.width_factor } else { 1.0 };
+            let w = 0.6 * h * chars * width_factor;
+            let (ux, uy) = (t.rotation.cos(), t.rotation.sin());
+            // Along the baseline (u) and up the text (v), from the insertion point.
+            let at = |p: ocs_plugin_api::host::acadrust::types::Vector3, du: f64, dv: f64| {
+                Pt::new(p.x + du * ux - dv * uy, p.y + du * uy + dv * ux)
             };
-            Some((Pt::new(p.x, p.y), t.value.clone()))
+            let ins = t.insertion_point;
+            let p = match (t.horizontal_alignment, t.alignment_point) {
+                // Aligned and Fit run from the insertion point to the
+                // alignment point.
+                (TextHorizontalAlignment::Aligned | TextHorizontalAlignment::Fit, Some(a)) => {
+                    let mid = Pt::new((ins.x + a.x) / 2.0, (ins.y + a.y) / 2.0);
+                    Pt::new(mid.x - h / 2.0 * uy, mid.y + h / 2.0 * ux)
+                }
+                (TextHorizontalAlignment::Middle, Some(a)) => Pt::new(a.x, a.y),
+                (TextHorizontalAlignment::Left, _) | (_, None) => {
+                    let dv = vertical_offset(t.vertical_alignment, h);
+                    at(ins, w / 2.0, dv)
+                }
+                (TextHorizontalAlignment::Center, Some(a)) => at(a, 0.0, vertical_offset(t.vertical_alignment, h)),
+                (TextHorizontalAlignment::Right, Some(a)) => at(a, -w / 2.0, vertical_offset(t.vertical_alignment, h)),
+            };
+            Some((p, t.value.clone()))
         }
-        EntityType::MText(m) => Some((Pt::new(m.insertion_point.x, m.insertion_point.y), m.value.clone())),
+        EntityType::MText(m) => {
+            use ocs_plugin_api::host::acadrust::entities::AttachmentPoint as A;
+            let h = m.height.abs().max(1e-9);
+            let lines = m.value.matches("\\P").count() as f64 + 1.0;
+            let longest = m
+                .value
+                .split("\\P")
+                .map(|l| bpn_core::nib::strip_mtext_codes(l).chars().count())
+                .max()
+                .unwrap_or(1)
+                .max(1) as f64;
+            let w = if m.rectangle_width > 0.0 {
+                m.rectangle_width.min(0.6 * h * longest)
+            } else {
+                0.6 * h * longest
+            };
+            let tall = h * (1.0 + (lines - 1.0) * 1.667);
+            let (du, dv) = match m.attachment_point {
+                A::TopLeft => (w / 2.0, -tall / 2.0),
+                A::TopCenter => (0.0, -tall / 2.0),
+                A::TopRight => (-w / 2.0, -tall / 2.0),
+                A::MiddleLeft => (w / 2.0, 0.0),
+                A::MiddleCenter => (0.0, 0.0),
+                A::MiddleRight => (-w / 2.0, 0.0),
+                A::BottomLeft => (w / 2.0, tall / 2.0),
+                A::BottomCenter => (0.0, tall / 2.0),
+                A::BottomRight => (-w / 2.0, tall / 2.0),
+            };
+            let r = match m.dwg_x_direction {
+                Some(d) if d.x != 0.0 || d.y != 0.0 => d.y.atan2(d.x),
+                _ => m.rotation,
+            };
+            let (ux, uy) = (r.cos(), r.sin());
+            let p = m.insertion_point;
+            Some((
+                Pt::new(p.x + du * ux - dv * uy, p.y + du * uy + dv * ux),
+                m.value.clone(),
+            ))
+        }
         _ => None,
+    }
+}
+
+/// How far the middle of a line of text sits above its alignment point.
+fn vertical_offset(v: TextVerticalAlignment, h: f64) -> f64 {
+    match v {
+        TextVerticalAlignment::Baseline | TextVerticalAlignment::Bottom => h / 2.0,
+        TextVerticalAlignment::Middle => 0.0,
+        TextVerticalAlignment::Top => -h / 2.0,
     }
 }
 
@@ -102,7 +175,33 @@ pub fn fetch(host: &dyn HostApi, handles: &[Handle]) -> Vec<(Handle, EntityType)
             ),
         }
     }
-    out
+    keep_model_space(host, out)
+}
+
+/// Drop entities that are not in model space: the geometry inside block
+/// definitions (in block units) and paper-space layouts. The document reader
+/// lists every entity, so a layer scan finds those too.
+///
+/// When every entity has the same owner there is nothing to sort out, and
+/// the document header is not read (it costs a full snapshot when the
+/// plugin runs out of process).
+fn keep_model_space(host: &dyn HostApi, list: Vec<(Handle, EntityType)>) -> Vec<(Handle, EntityType)> {
+    let Some(first_owner) = list.first().map(|(_, e)| e.common().owner_handle) else {
+        return list;
+    };
+    if list.iter().all(|(_, e)| e.common().owner_handle == first_owner) {
+        return list;
+    }
+    let ms = host.document().header.model_space_block_handle;
+    if ms.is_null() {
+        return list;
+    }
+    list.into_iter()
+        .filter(|(_, e)| {
+            let o = e.common().owner_handle;
+            o == ms || o.is_null()
+        })
+        .collect()
 }
 
 /// The parcels to work on: the selected polylines when something is
@@ -211,6 +310,20 @@ pub fn line(layer: &str, a: Pt, b: Pt) -> EntityType {
     on_layer(EntityType::Line(Line::from_coords(a.x, a.y, 0.0, b.x, b.y, 0.0)), layer)
 }
 
+/// A raster image of `file` whose pixel (0, 0) corner is at `corner`, with
+/// one pixel's `u` (along a row) and `v` (up a column) vectors. The host
+/// reads the file for its pixel size.
+pub fn raster_image(layer: &str, file: &str, corner: Pt, u: Pt, v: Pt) -> EntityType {
+    use ocs_plugin_api::host::acadrust::entities::{ImageDisplayFlags, RasterImage};
+    let mut r = RasterImage::new(file, Vector3::new(corner.x, corner.y, 0.0), 1.0, 1.0);
+    r.common.layer = layer.to_string();
+    r.u_vector = Vector3::new(u.x, u.y, 0.0);
+    r.v_vector = Vector3::new(v.x, v.y, 0.0);
+    r.flags =
+        ImageDisplayFlags::SHOW_IMAGE | ImageDisplayFlags::SHOW_NOT_ALIGNED | ImageDisplayFlags::USE_CLIPPING_BOUNDARY;
+    EntityType::RasterImage(r)
+}
+
 pub fn circle(layer: &str, c: Pt, r: f64) -> EntityType {
     on_layer(EntityType::Circle(Circle::from_coords(c.x, c.y, 0.0, r)), layer)
 }
@@ -223,17 +336,31 @@ pub fn polyline(layer: &str, pts: &[Pt], closed: bool) -> EntityType {
 
 /// Remove the vertices not in `keep` and set the closed flag, keeping
 /// everything else about the polyline (handle, layer, widths, bulges).
-pub fn rebuild_polyline(e: &EntityType, keep: &[usize], closed: bool) -> Option<EntityType> {
+pub fn rebuild_polyline(e: &EntityType, keep: &[(usize, f64)], closed: bool) -> Option<EntityType> {
     match e {
         EntityType::LwPolyline(p) => {
             let mut q = p.clone();
-            q.vertices = keep.iter().map(|&i| p.vertices[i]).collect();
+            q.vertices = keep
+                .iter()
+                .map(|&(i, bulge)| {
+                    let mut v = p.vertices[i];
+                    v.bulge = bulge;
+                    v
+                })
+                .collect();
             q.is_closed = closed;
             Some(EntityType::LwPolyline(q))
         }
         EntityType::Polyline2D(p) => {
             let mut q = p.clone();
-            q.vertices = keep.iter().map(|&i| p.vertices[i].clone()).collect();
+            q.vertices = keep
+                .iter()
+                .map(|&(i, bulge)| {
+                    let mut v = p.vertices[i].clone();
+                    v.bulge = bulge;
+                    v
+                })
+                .collect();
             let bits = q.flags.bits();
             q.flags = ocs_plugin_api::host::acadrust::entities::PolylineFlags::from_bits(if closed {
                 bits | 1
@@ -295,8 +422,72 @@ pub fn map_points(e: &EntityType, f: &dyn Fn(Pt) -> Pt) -> Option<EntityType> {
         EntityType::MText(m) => {
             m.rotation = rot(m.insertion_point, m.rotation);
             m.insertion_point = v3(m.insertion_point);
+            // The renderer prefers this saved direction over `rotation`.
+            m.dwg_x_direction = None;
+        }
+        // A block reference moves by its insertion point and turns with the
+        // grid; its definition is in block units and stays as it is.
+        EntityType::Insert(i) => {
+            i.rotation = rot(i.insert_point, i.rotation);
+            i.insert_point = v3(i.insert_point);
+            for a in &mut i.attributes {
+                a.rotation = rot(a.insertion_point, a.rotation);
+                a.insertion_point = v3(a.insertion_point);
+                a.alignment_point = v3(a.alignment_point);
+            }
         }
         _ => return None,
     }
     Some(out)
+}
+
+#[cfg(test)]
+mod text_position_tests {
+    use super::*;
+    use ocs_plugin_api::host::acadrust::entities::{AttachmentPoint, MText};
+
+    fn left(value: &str, at: (f64, f64), h: f64, rot: f64) -> EntityType {
+        let mut t = Text::with_value(value, Vector3::new(at.0, at.1, 0.0)).with_height(h);
+        t.rotation = rot;
+        EntityType::Text(t)
+    }
+
+    #[test]
+    fn left_text_is_located_at_its_middle() {
+        // 15 characters, height 1: about 9 m long, middle 4.5 m along.
+        let (p, _) = text_of(&left("317101000100001", (100.0, 200.0), 1.0, 0.0)).unwrap();
+        assert!((p.x - 104.5).abs() < 1e-9 && (p.y - 200.5).abs() < 1e-9, "{p:?}");
+        // Turned 90°: the text runs north.
+        let (p, _) = text_of(&left("12", (0.0, 0.0), 2.0, std::f64::consts::FRAC_PI_2)).unwrap();
+        assert!((p.x + 1.0).abs() < 1e-9 && (p.y - 1.2).abs() < 1e-9, "{p:?}");
+    }
+
+    #[test]
+    fn centred_and_aligned_text() {
+        let mut t = Text::with_value("ABCD", Vector3::new(0.0, 0.0, 0.0)).with_height(1.0);
+        t.horizontal_alignment = TextHorizontalAlignment::Center;
+        t.vertical_alignment = TextVerticalAlignment::Middle;
+        t.alignment_point = Some(Vector3::new(50.0, 60.0, 0.0));
+        let (p, _) = text_of(&EntityType::Text(t.clone())).unwrap();
+        assert_eq!(p, Pt::new(50.0, 60.0));
+        t.horizontal_alignment = TextHorizontalAlignment::Aligned;
+        t.alignment_point = Some(Vector3::new(10.0, 0.0, 0.0));
+        let (p, _) = text_of(&EntityType::Text(t)).unwrap();
+        assert!((p.x - 5.0).abs() < 1e-9 && (p.y - 0.5).abs() < 1e-9, "{p:?}");
+    }
+
+    #[test]
+    fn mtext_follows_its_attachment_point() {
+        let mut m = MText::new();
+        m.value = "\\L317101000100020\\l".into();
+        m.height = 1.0;
+        m.insertion_point = Vector3::new(0.0, 0.0, 0.0);
+        m.attachment_point = AttachmentPoint::TopLeft;
+        let (p, text) = text_of(&EntityType::MText(Box::new(m.clone()))).unwrap();
+        assert!((p.x - 4.5).abs() < 1e-9 && (p.y + 0.5).abs() < 1e-9, "{p:?}");
+        assert_eq!(bpn_core::nib::normalize(&text), "317101000100020");
+        m.attachment_point = AttachmentPoint::MiddleCenter;
+        let (p, _) = text_of(&EntityType::MText(Box::new(m))).unwrap();
+        assert_eq!(p, Pt::new(0.0, 0.0));
+    }
 }

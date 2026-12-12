@@ -219,20 +219,43 @@ impl Survey {
                 if f.len() < 2 {
                     return Err("type: angle distance [name], e.g. 45°30'15\" 25.40".into());
                 }
-                let ang = survey::parse_angle(f[0]).ok_or_else(|| format!("'{}' is not an angle", f[0]))?;
-                let d = num(f[1])
+                // "45 30 15 25.40": degrees, minutes and seconds typed with
+                // spaces. Four leading numbers can only mean that (a name
+                // after the distance would be the third value).
+                let spaced_dms = f.len() >= 4
+                    && f[..4].iter().all(|t| num(t).is_some())
+                    && f[1..3].iter().all(|t| num(t).is_some_and(|v| (0.0..60.0).contains(&v)));
+                let (angle_text, rest) = if spaced_dms {
+                    (f[..3].join(" "), &f[3..])
+                } else {
+                    (f[0].to_string(), &f[1..])
+                };
+                if rest.len() > 2 {
+                    return Err(format!(
+                        "too many values in '{}'; type: angle distance [name], e.g. 45°30'15\" 25.40 or 45-30-15 25.40",
+                        text.trim()
+                    ));
+                }
+                let ang = survey::parse_angle(&angle_text).ok_or_else(|| format!("'{angle_text}' is not an angle"))?;
+                let d = num(rest[0])
                     .filter(|d| *d > 0.0)
-                    .ok_or_else(|| format!("'{}' is not a distance", f[1]))?;
+                    .ok_or_else(|| format!("'{}' is not a distance", rest[0]))?;
                 let p = match (self.azimuth_mode, self.b) {
                     (true, _) | (_, None) => survey::polar(a, ang, d),
                     (false, Some(b)) => survey::polar_from_backsight(a, b, ang, d),
                 };
-                Ok((p, f.get(2).map(|s| s.to_string())))
+                Ok((p, rest.get(1).map(|s| s.to_string())))
             }
             Method::Ortho => {
                 let b = self.b.ok_or("no baseline end yet")?;
                 if f.len() < 2 {
                     return Err("type: chainage offset [name]; offset is positive to the right of the baseline".into());
+                }
+                if f.len() > 3 {
+                    return Err(format!(
+                        "too many values in '{}'; type: chainage offset [name]",
+                        text.trim()
+                    ));
                 }
                 let ch = num(f[0]).ok_or_else(|| format!("'{}' is not a chainage", f[0]))?;
                 let off = num(f[1]).ok_or_else(|| format!("'{}' is not an offset", f[1]))?;
@@ -254,6 +277,12 @@ impl Survey {
                 if let Some(s) = f.get(2).and_then(|s| Side::parse(s)) {
                     side = s;
                     f.remove(2);
+                }
+                if f.len() > 3 {
+                    return Err(format!(
+                        "too many values in '{}'; type: distance-from-A distance-from-B [L|R] [name]",
+                        text.trim()
+                    ));
                 }
                 let p = survey::trilaterate(a, da, b, db, side)
                     .ok_or("the two circles do not meet; check the distances")?;
@@ -410,6 +439,30 @@ mod tests {
         let (p, name) = s.solve("180°00'00\" 5,5 BT1").unwrap();
         assert!((p.x - 1000.0).abs() < 1e-9 && (p.y - 1994.5).abs() < 1e-9);
         assert_eq!(name.as_deref(), Some("BT1"));
+    }
+
+    #[test]
+    fn polar_angles_typed_with_spaces() {
+        let mut s = survey(Method::Polar);
+        s.on_point([0.0, 0.0, 0.0]);
+        s.on_enter();
+        let az = 45.0 + 30.0 / 60.0 + 15.0 / 3600.0;
+        let want = survey::polar(Pt::new(0.0, 0.0), az, 25.4);
+        for reading in ["45 30 15 25.40", "45-30-15 25.40", "45°30'15\" 25,40", "45d30m15s 25.4"] {
+            let (p, name) = s.solve(reading).unwrap();
+            assert!(p.dist(want) < 1e-9, "{reading}: {p:?}");
+            assert!(name.is_none(), "{reading}");
+        }
+        let (p, name) = s.solve("45 30 15 25.40 BT7").unwrap();
+        assert!(p.dist(want) < 1e-9);
+        assert_eq!(name.as_deref(), Some("BT7"));
+        // Angle, distance and a numeric point name stay that.
+        let (p, name) = s.solve("45.5 25.4 101").unwrap();
+        assert!(p.dist(survey::polar(Pt::new(0.0, 0.0), 45.5, 25.4)) < 1e-9);
+        assert_eq!(name.as_deref(), Some("101"));
+        // Leftovers are refused, not ignored.
+        assert!(s.solve("45 25.4 BT1 extra").unwrap_err().contains("too many values"));
+        assert!(s.solve("45 70 15 25.4").is_err(), "70 is not minutes");
     }
 
     #[test]

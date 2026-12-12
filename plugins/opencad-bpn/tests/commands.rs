@@ -21,6 +21,13 @@ struct TestHost {
     xrecords: HashMap<String, Vec<XRecordEntry>>,
     layers: Vec<String>,
     commands: Vec<String>,
+    /// Lines run through `run_command`'s quiet mode.
+    quiet: Vec<String>,
+    /// Behave like an older host without `run_command`.
+    old_host: bool,
+    /// Pixel sizes of the pictures this host "can read", by path: the real
+    /// host reads them from the file when an image entity is added.
+    pictures: HashMap<String, (f64, f64)>,
     geo: Option<GeoLocation>,
     interactive: Option<Box<dyn InteractiveCommand>>,
 }
@@ -70,7 +77,15 @@ impl HostApi for TestHost {
     fn document_mut(&mut self) -> &mut Document {
         &mut self.doc
     }
-    fn add_entity(&mut self, entity: EntityType) -> Handle {
+    fn add_entity(&mut self, mut entity: EntityType) -> Handle {
+        if let EntityType::RasterImage(r) = &mut entity {
+            // As the host does: read the picture's size and make its definition.
+            let Some(&(w, h)) = self.pictures.get(&r.file_path) else {
+                return Handle::NULL;
+            };
+            r.size = Vector2::new(w, h);
+            r.definition_handle = Some(Handle::from(0xDEFu64));
+        }
         self.doc.add_entity(entity).expect("add entity")
     }
     fn bump_geometry(&mut self) {}
@@ -133,6 +148,21 @@ impl HostApi for TestHost {
     fn execute_command(&mut self, cmd: &str) -> bool {
         self.commands.push(cmd.to_string());
         true
+    }
+    fn run_command(
+        &mut self,
+        request: ocs_plugin_api::host::CommandRequest,
+    ) -> Result<ocs_plugin_api::host::CommandOutcome, String> {
+        match request {
+            ocs_plugin_api::host::CommandRequest::RunQuiet { line } if !self.old_host => {
+                self.quiet.push(line);
+                Ok(ocs_plugin_api::host::CommandOutcome {
+                    status: "completed".into(),
+                    ..Default::default()
+                })
+            }
+            _ => Err("running commands is not supported by this host".into()),
+        }
     }
     fn system_variable(&self, _name: &str) -> Option<HostSettingValue> {
         None
@@ -301,7 +331,13 @@ fn annotations() {
     let (a, _) = two_parcels(&mut h);
     h.run("BPNDIM");
     let dims = h.texts_on("BPN_JARAK");
-    assert_eq!(dims.len(), 8);
+    // 8 sides, one of them shared: it is written once.
+    assert_eq!(dims.len(), 7);
+    assert!(
+        h.said("1 side(s) shared by two parcels are written once"),
+        "{:?}",
+        h.out
+    );
     assert!(
         dims.contains(&"20,00".to_string()) && dims.contains(&"10,00".to_string()),
         "{dims:?}"
@@ -401,18 +437,84 @@ fn basemap_checks_zone_and_attaches() {
     std::fs::create_dir_all(&dir).unwrap();
     let mut h = TestHost::default();
     h.run("BPNZONE 48.2");
-    // A JPG with a world file: placed, CRS unknown.
+    // A JPG with a world file: placed by its world file, CRS unknown.
     let img = dir.join("foto.jpg");
-    std::fs::write(&img, b"not really a jpeg").unwrap();
+    std::fs::write(&img, b"a picture").unwrap();
     std::fs::write(dir.join("foto.jgw"), "0.1\n0\n0\n-0.1\n236000\n817100\n").unwrap();
+    let real = std::fs::canonicalize(&img).unwrap().to_string_lossy().into_owned();
+    h.pictures.insert(real.clone(), (40.0, 30.0));
     h.run(&format!("BPNBASEMAP {}", img.display()));
-    assert!(h.said("assumed to match"), "{:?} {:?}", h.out, h.errors);
-    assert!(
-        h.commands.iter().any(|c| c.starts_with("IMAGEATTACH \"")),
-        "{:?}",
-        h.commands
+    assert!(h.said("taken as TM-3 48.2"), "{:?} {:?}", h.out, h.errors);
+    assert!(h.errors.is_empty(), "{:?}", h.errors);
+    assert!(h.commands.is_empty(), "no host command, no prompt: {:?}", h.commands);
+    let images: Vec<_> = h
+        .doc
+        .entities()
+        .filter_map(|e| match e {
+            EntityType::RasterImage(r) => Some(r.clone()),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(images.len(), 1);
+    let r = &images[0];
+    assert_eq!(r.common.layer, "BPN_PETA_DASAR");
+    assert_eq!(r.file_path, real);
+    assert_eq!(
+        r.definition_handle,
+        Some(Handle::from(0xDEFu64)),
+        "the host's definition is kept"
     );
+    // The world file names the centre of the top-left pixel; the image's
+    // insertion point is its bottom-left corner, 30 rows of 0.1 m lower.
+    assert!(
+        (r.insertion_point.x - 235999.95).abs() < 1e-9,
+        "{:?}",
+        r.insertion_point
+    );
+    assert!(
+        (r.insertion_point.y - (817100.05 - 3.0)).abs() < 1e-9,
+        "{:?}",
+        r.insertion_point
+    );
+    assert!((r.u_vector.x - 0.1).abs() < 1e-12 && r.u_vector.y.abs() < 1e-12);
+    assert!((r.v_vector.y - 0.1).abs() < 1e-12 && r.v_vector.x.abs() < 1e-12);
     assert!(h.layers.contains(&"BPN_PETA_DASAR".to_string()));
+    assert!(h.said("40 × 30 pixels of 0.1 m"), "{:?}", h.out);
+
+    // A picture the host cannot read: refused, nothing left behind.
+    let bad = dir.join("rusak.png");
+    std::fs::write(&bad, b"broken").unwrap();
+    std::fs::write(dir.join("rusak.pgw"), "1 0 0 -1 0 0").unwrap();
+    h.errors.clear();
+    h.run(&format!("BPNBASEMAP {}", bad.display()));
+    assert!(h.errors.iter().any(|e| e.contains("could not open")), "{:?}", h.errors);
+    let n_images = h
+        .doc
+        .entities()
+        .filter(|e| matches!(e, EntityType::RasterImage(_)))
+        .count();
+    assert_eq!(n_images, 1);
+
+    // No georeference at all: refused, with the way out.
+    let plain = dir.join("polos.png");
+    std::fs::write(&plain, b"png").unwrap();
+    h.errors.clear();
+    h.run(&format!("BPNBASEMAP {}", plain.display()));
+    assert!(h.errors.iter().any(|e| e.contains("no georeference")), "{:?}", h.errors);
+    assert!(h.said("IMAGEATTACH"), "{:?}", h.out);
+
+    // A broken world file is named, not guessed at.
+    let half = dir.join("setengah.png");
+    std::fs::write(&half, b"png").unwrap();
+    std::fs::write(dir.join("setengah.pgw"), "1 0 0").unwrap();
+    h.errors.clear();
+    h.run(&format!("BPNBASEMAP {}", half.display()));
+    assert!(
+        h.errors.iter().any(|e| e.contains("is not a world file")),
+        "{:?}",
+        h.errors
+    );
+
     // ECW without GDAL on PATH: explains the options, attaches nothing.
     let ecw = dir.join("citra.ecw");
     std::fs::write(&ecw, b"ecw").unwrap();
@@ -432,11 +534,23 @@ fn basemap_checks_zone_and_attaches() {
 fn classic_profile_runs_host_commands() {
     let mut h = TestHost::default();
     h.run("BPNCLASSIC");
-    assert_eq!(h.commands.first().map(String::as_str), Some("BACKGROUND CLASSIC"));
-    assert!(h.commands.iter().any(|c| c == "WSCURRENT CLASSIC"));
-    h.commands.clear();
+    // Run quietly, so the settings do not flood the command line.
+    assert!(h.commands.is_empty(), "{:?}", h.commands);
+    assert_eq!(h.quiet.first().map(String::as_str), Some("BACKGROUND CLASSIC"));
+    assert!(h.quiet.iter().any(|c| c == "WSCURRENT CLASSIC"));
+    assert!(h.errors.is_empty(), "{:?}", h.errors);
+    h.quiet.clear();
     h.run("BPNCLASSIC black");
-    assert_eq!(h.commands.first().map(String::as_str), Some("BACKGROUND BLACK"));
+    assert_eq!(h.quiet.first().map(String::as_str), Some("BACKGROUND BLACK"));
+    // An older host without quiet runs gets the plain commands.
+    let mut old = TestHost {
+        old_host: true,
+        ..Default::default()
+    };
+    old.run("BPNCLASSIC");
+    assert_eq!(old.commands.first().map(String::as_str), Some("BACKGROUND CLASSIC"));
+    assert_eq!(old.commands.len(), 1 + opencad_bpn::commands::CLASSIC_PROFILE.len());
+    assert!(old.errors.is_empty(), "{:?}", old.errors);
 }
 
 #[test]
@@ -448,4 +562,91 @@ fn shipped_examples_load_cleanly() {
     assert_eq!(h.layers.len(), 13);
     h.run(&format!("BPNIMPORT \"{root}/examples/titik-contoh.csv\""));
     assert!(h.said("4 point(s)"), "{:?} {:?}", h.out, h.errors);
+}
+
+/// A fake connected service, to show the command works once a real one exists.
+struct FakeKkp;
+
+impl opencad_bpn::kkp::KkpService for FakeKkp {
+    fn name(&self) -> &str {
+        "fake"
+    }
+    fn status(&self) -> opencad_bpn::kkp::KkpStatus {
+        opencad_bpn::kkp::KkpStatus::Connected {
+            user: "surveyor".into(),
+        }
+    }
+    fn find_parcel(&self, nib: &str) -> Result<opencad_bpn::kkp::KkpParcel, opencad_bpn::kkp::KkpError> {
+        if nib != "10050101000123" {
+            return Err(opencad_bpn::kkp::KkpError::NotFound(format!("NIB {nib}")));
+        }
+        Ok(opencad_bpn::kkp::KkpParcel {
+            nib: nib.into(),
+            ring: bpn_core::geom::Ring::from_points(
+                &[
+                    Pt::new(0.0, 0.0),
+                    Pt::new(20.0, 0.0),
+                    Pt::new(20.0, 15.0),
+                    Pt::new(0.0, 15.0),
+                ],
+                true,
+            ),
+            zone: bpn_core::tm3::Tm3Zone::parse("48.2").unwrap(),
+            registered_area: Some(301.0),
+            right: Some("HM".into()),
+        })
+    }
+    fn parcels_in(
+        &self,
+        _: bpn_core::tm3::Tm3Zone,
+        _: bpn_core::geom::BBox,
+    ) -> Result<Vec<opencad_bpn::kkp::KkpParcel>, opencad_bpn::kkp::KkpError> {
+        Ok(vec![])
+    }
+    fn nib_exists(&self, _: &str) -> Result<bool, opencad_bpn::kkp::KkpError> {
+        Ok(false)
+    }
+    fn basemaps(&self) -> Result<Vec<opencad_bpn::kkp::KkpBasemap>, opencad_bpn::kkp::KkpError> {
+        Ok(vec![])
+    }
+    fn submit_parcels(&self, _: &[opencad_bpn::kkp::KkpParcel]) -> Result<String, opencad_bpn::kkp::KkpError> {
+        Ok(String::new())
+    }
+}
+
+#[test]
+fn kkp_stub_is_offline_and_changes_nothing() {
+    let mut host = TestHost::default();
+    two_parcels(&mut host);
+    let before = host.doc.entities().count();
+    for cmd in ["BPNKKP", "BPNKKP STATUS", "bpnkkp status", "BPNKKP NIB 10050101000123"] {
+        host.run(cmd);
+        assert!(host.said("not connected in this build"), "{cmd}: {:?}", host.out);
+        assert!(host.errors.is_empty(), "{cmd}: {:?}", host.errors);
+    }
+    host.run("BPNKKP NIB 12A");
+    assert!(host.said("give a NIB of digits"));
+    host.run("BPNKKP NIB");
+    assert!(host.said("give a NIB of digits"));
+    host.run("BPNKKP UPLOAD");
+    assert!(host.said("unknown option UPLOAD"));
+    assert_eq!(host.doc.entities().count(), before, "BPNKKP must not touch the drawing");
+    assert!(host.commands.is_empty());
+}
+
+#[test]
+fn kkp_command_reports_a_connected_service() {
+    let mut host = TestHost::default();
+    opencad_bpn::commands::kkp_cmd(&mut host, &FakeKkp, "STATUS");
+    assert!(host.said("connected to fake as surveyor"), "{:?}", host.out);
+    host.out.clear();
+    opencad_bpn::commands::kkp_cmd(&mut host, &FakeKkp, "NIB 10050101000123");
+    assert!(
+        host.said("NIB 10050101000123 in zone 48.2: 4 corners, drawn area 300.00 m², registered 301 m², HM."),
+        "{:?}",
+        host.out
+    );
+    host.out.clear();
+    opencad_bpn::commands::kkp_cmd(&mut host, &FakeKkp, "NIB 999");
+    assert!(host.said("NIB 999 was not found in KKP Web"), "{:?}", host.errors);
 }

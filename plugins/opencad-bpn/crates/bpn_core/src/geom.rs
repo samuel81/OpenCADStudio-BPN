@@ -127,6 +127,54 @@ impl Ring {
         }
     }
 
+    /// Which vertices survive duplicate removal, each with the bulge it must
+    /// carry, and whether the result is closed.
+    ///
+    /// Consecutive vertices within `eps` collapse into the first one, which
+    /// takes the later vertex's bulge (the zero-length side between them has
+    /// no arc of its own). A closed ring whose last vertex repeats the first
+    /// drops it. An open ring whose ends are within `close_within` is closed
+    /// (pass 0 to never close an open ring).
+    pub fn dedupe_plan(&self, eps: f64, close_within: f64) -> (Vec<(usize, f64)>, bool) {
+        let mut keep: Vec<(usize, f64)> = Vec::with_capacity(self.vertices.len());
+        for (i, v) in self.vertices.iter().enumerate() {
+            match keep.last_mut() {
+                Some((j, bulge)) if self.vertices[*j].p.dist(v.p) <= eps => *bulge = v.bulge,
+                _ => keep.push((i, v.bulge)),
+            }
+        }
+        let mut closed = self.closed;
+        if keep.len() >= 3 {
+            let first = self.vertices[keep[0].0].p;
+            let last = self.vertices[keep[keep.len() - 1].0].p;
+            let gap = first.dist(last);
+            if closed && gap <= eps {
+                keep.pop();
+            } else if !closed && gap <= close_within.max(eps) && close_within > 0.0 {
+                keep.pop();
+                closed = true;
+            }
+        }
+        (keep, closed)
+    }
+
+    /// The ring with repeated vertices removed (see [`Ring::dedupe_plan`]);
+    /// open rings stay open. Annotation works on this, so a closing vertex
+    /// drawn on top of the first is not numbered or measured twice.
+    pub fn simplified(&self, eps: f64) -> Ring {
+        let (keep, closed) = self.dedupe_plan(eps, 0.0);
+        Ring {
+            vertices: keep
+                .into_iter()
+                .map(|(i, bulge)| Vertex {
+                    p: self.vertices[i].p,
+                    bulge,
+                })
+                .collect(),
+            closed,
+        }
+    }
+
     /// The segments of the ring as (start, end, bulge), including the closing
     /// segment when the ring is closed.
     pub fn segments(&self) -> impl Iterator<Item = (Pt, Pt, f64)> + '_ {

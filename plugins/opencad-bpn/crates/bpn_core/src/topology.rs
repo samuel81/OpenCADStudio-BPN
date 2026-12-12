@@ -47,7 +47,8 @@ pub struct CheckConfig {
     pub gap_tolerance: f64,
     /// Parcels smaller than this are degenerate (default 0.01 m²).
     pub min_area: f64,
-    /// Chord tolerance used to straighten arcs (default 5 mm).
+    /// Largest chord tolerance used to straighten arcs (default 5 mm); the
+    /// check uses at most half of `eps`, so shared arcs line up.
     pub arc_sagitta: f64,
     /// Check NIB labels (needs labels; off when there are none yet).
     pub check_labels: bool,
@@ -77,6 +78,9 @@ pub enum IssueKind {
     Degenerate,
     /// Two consecutive vertices at the same place.
     DuplicateVertex,
+    /// A drawn side shorter than the gap tolerance but longer than `eps`:
+    /// usually a stray vertex. `value` is its length.
+    ShortSide,
     /// The boundary crosses itself.
     SelfIntersection,
     /// The same parcel is drawn twice.
@@ -103,10 +107,11 @@ impl IssueKind {
             IssueKind::NotClosed => "not closed",
             IssueKind::Degenerate => "degenerate parcel",
             IssueKind::DuplicateVertex => "duplicate vertex",
+            IssueKind::ShortSide => "very short side",
             IssueKind::SelfIntersection => "self-intersection",
             IssueKind::DuplicateParcel => "duplicate parcel",
             IssueKind::Overlap => "overlap",
-            IssueKind::Gap => "gap / sliver",
+            IssueKind::Gap => "gap or sliver",
             IssueKind::NoLabel => "no NIB label",
             IssueKind::MultipleLabels => "several NIB labels",
             IssueKind::OrphanLabel => "NIB label outside parcels",
@@ -120,10 +125,11 @@ impl IssueKind {
             IssueKind::NotClosed => "poligon tidak tertutup",
             IssueKind::Degenerate => "bidang tidak valid",
             IssueKind::DuplicateVertex => "titik ganda",
+            IssueKind::ShortSide => "sisi sangat pendek",
             IssueKind::SelfIntersection => "batas berpotongan sendiri",
             IssueKind::DuplicateParcel => "bidang ganda",
             IssueKind::Overlap => "tumpang tindih",
-            IssueKind::Gap => "celah / sliver",
+            IssueKind::Gap => "celah",
             IssueKind::NoLabel => "tanpa NIB",
             IssueKind::MultipleLabels => "NIB lebih dari satu",
             IssueKind::OrphanLabel => "NIB di luar bidang",
@@ -180,7 +186,11 @@ impl Report {
 
 struct Prepared {
     id: u64,
+    /// The boundary with arcs straightened, for crossings and containment.
     pts: Vec<Pt>,
+    /// The drawn corners only, for the gap check: a point on an arc's
+    /// straightened run is not a corner.
+    corners: Vec<Pt>,
     bbox: BBox,
     usable: bool,
 }
@@ -254,11 +264,39 @@ fn prepare(p: &ParcelInput, cfg: &CheckConfig, issues: &mut Vec<Issue>) -> Prepa
         vertices: ring.vertices.clone(),
         closed: true,
     };
-    let mut pts = closed_ring.densify(cfg.arc_sagitta);
-    // A last vertex drawn on top of the first is the closure, not a corner.
+    // Sides of the drawn vertices that are longer than `eps` but within the
+    // gap tolerance: a stray vertex, not a real side. (Checked before arcs
+    // are straightened, whose chords are not drawn sides.)
+    {
+        let v = &ring.vertices;
+        let n = v.len();
+        let sides = if ring.closed { n } else { n.saturating_sub(1) };
+        for i in 0..sides {
+            let (a, b) = (v[i].p, v[(i + 1) % n].p);
+            let d = a.dist(b);
+            if d > cfg.eps && d <= cfg.gap_tolerance {
+                issues.push(Issue {
+                    kind: IssueKind::ShortSide,
+                    at: b,
+                    parcels: vec![p.id],
+                    labels: vec![],
+                    value: d,
+                });
+            }
+        }
+    }
+    // Arcs become chords that stray from the true arc by at most half the
+    // point tolerance, so two parcels sharing an arc, each straightened on
+    // its own vertices, still meet within `eps` and are not reported as
+    // overlapping or gapped.
+    let mut pts = closed_ring.densify(cfg.arc_sagitta.min(cfg.eps * 0.5));
+    // An open polyline whose ends nearly touch is checked as if closed (it
+    // is already reported as not closed). A closed ring keeps a repeated
+    // closing vertex, which is reported below as a duplicate vertex.
     if pts.len() > 1
+        && !ring.closed
+        && closes_by_touch
         && pts[0].dist(pts[pts.len() - 1]) <= cfg.gap_tolerance.max(cfg.eps)
-        && (ring.closed || closes_by_touch)
     {
         pts.pop();
     }
@@ -316,6 +354,7 @@ fn prepare(p: &ParcelInput, cfg: &CheckConfig, issues: &mut Vec<Issue>) -> Prepa
             id: p.id,
             bbox: BBox::of(&clean),
             pts: clean,
+            corners: ring.vertices.iter().map(|v| v.p).collect(),
             usable: false,
         };
     }
@@ -323,6 +362,7 @@ fn prepare(p: &ParcelInput, cfg: &CheckConfig, issues: &mut Vec<Issue>) -> Prepa
         id: p.id,
         bbox: BBox::of(&clean),
         pts: clean,
+        corners: ring.vertices.iter().map(|v| v.p).collect(),
         usable: usable_shape,
     }
 }
@@ -418,7 +458,7 @@ fn check_pair(a: &Prepared, b: &Prepared, cfg: &CheckConfig) -> Vec<Issue> {
     let mut out = Vec::new();
     for (x, y) in [(a, b), (b, a)] {
         let grown = y.bbox.expand(cfg.gap_tolerance);
-        for &v in &x.pts {
+        for &v in &x.corners {
             if !grown.contains(v) {
                 continue;
             }
@@ -571,6 +611,125 @@ mod tests {
     }
     const X0: f64 = 236_200.0;
     const Y0: f64 = 817_190.0;
+
+    /// Parcel A below an arc from (x0+L, y0) to (x0, y0) with bulge `b`
+    /// (bulging north); the land above the arc split into `parts` parcels,
+    /// each drawn on its own piece of the arc.
+    fn arc_split(b: f64, parts: usize, shift: f64) -> Vec<ParcelInput> {
+        use crate::geom::Vertex;
+        let (x0, y0, len) = (X0, Y0, 40.0);
+        let theta = 4.0 * b.atan();
+        let r = (len / 2.0) / (theta / 2.0).sin();
+        // Centre below the chord (the arc bulges north).
+        let c = Pt::new(x0 + len / 2.0, y0 - len / 2.0 / (theta / 2.0).tan());
+        let start = (y0 - c.y).atan2(x0 + len - c.x); // angle of (x0+L, y0)
+        let at = |k: f64| {
+            let a = start + theta * k;
+            Pt::new(c.x + r * a.cos(), c.y + r * a.sin())
+        };
+        let mut out = vec![ParcelInput {
+            id: 1,
+            ring: Ring {
+                vertices: vec![
+                    Vertex {
+                        p: Pt::new(x0, y0 - 20.0),
+                        bulge: 0.0,
+                    },
+                    Vertex {
+                        p: Pt::new(x0 + len, y0 - 20.0),
+                        bulge: 0.0,
+                    },
+                    Vertex { p: at(0.0), bulge: b },
+                    Vertex { p: at(1.0), bulge: 0.0 },
+                ],
+                closed: true,
+            },
+        }];
+        let piece = -(theta / parts as f64 / 4.0).tan();
+        for k in 0..parts {
+            // Walk west to east along the arc: from k+1 to k (clockwise).
+            let (w, e) = (
+                at(1.0 - k as f64 / parts as f64),
+                at(1.0 - (k + 1) as f64 / parts as f64),
+            );
+            out.push(ParcelInput {
+                id: 2 + k as u64,
+                ring: Ring {
+                    vertices: vec![
+                        Vertex { p: w, bulge: piece },
+                        Vertex { p: e, bulge: 0.0 },
+                        Vertex {
+                            p: Pt::new(e.x, y0 + 30.0 + shift),
+                            bulge: 0.0,
+                        },
+                        Vertex {
+                            p: Pt::new(w.x, y0 + 30.0 + shift),
+                            bulge: 0.0,
+                        },
+                    ],
+                    closed: true,
+                },
+            });
+        }
+        out
+    }
+
+    #[test]
+    fn an_arc_shared_by_several_neighbours_is_clean() {
+        for b in [0.05, 0.2, 0.4, 1.0] {
+            for parts in [1, 2, 3, 7] {
+                let ps = arc_split(b, parts, 0.0);
+                let r = check(&ps, &[], &no_labels());
+                assert!(r.is_clean(), "bulge {b}, {parts} parts: {:?}", r.issues);
+                // The pieces add up to parcel A's arc.
+                let above: f64 = ps[1..].iter().map(|p| p.ring.area()).sum();
+                let flat = 40.0 * 30.0;
+                let a_cap = 40.0 * 20.0 - ps[0].ring.area();
+                assert!((above - (flat + a_cap)).abs() < 1e-6, "areas {above} {a_cap}");
+            }
+        }
+    }
+
+    #[test]
+    fn a_bulge_into_a_neighbour_is_still_an_overlap() {
+        // The neighbours' pieces bulge 2 cm less than A's arc: A overlaps them.
+        let mut ps = arc_split(0.3, 2, 0.0);
+        ps[0].ring.vertices[2].bulge = 0.3 + 0.002;
+        let rep = check(&ps, &[], &no_labels());
+        assert!(rep.count(IssueKind::Overlap) >= 1, "{:?}", rep.tally());
+    }
+
+    #[test]
+    fn stray_and_repeated_vertices_are_reported() {
+        // A closing vertex 2 cm from the first: a very short side.
+        let mut p = rect(1, X0, Y0, 10.0, 20.0);
+        p.ring.vertices.push(crate::geom::Vertex {
+            p: Pt::new(X0 + 0.02, Y0),
+            bulge: 0.0,
+        });
+        let r = check(&[p], &[], &no_labels());
+        assert_eq!(r.count(IssueKind::ShortSide), 1, "{:?}", r.issues);
+        assert_eq!(r.issues.len(), 1, "{:?}", r.issues);
+        // A closing vertex repeating the first: a duplicate vertex.
+        let mut p = rect(1, X0, Y0, 10.0, 20.0);
+        p.ring.vertices.push(crate::geom::Vertex {
+            p: Pt::new(X0, Y0),
+            bulge: 0.0,
+        });
+        let r = check(&[p], &[], &no_labels());
+        assert_eq!(r.count(IssueKind::DuplicateVertex), 1, "{:?}", r.issues);
+        assert_eq!(r.issues.len(), 1, "{:?}", r.issues);
+        // An open polyline whose ends touch: only "not closed".
+        let mut p = rect(1, X0, Y0, 10.0, 20.0);
+        p.ring.vertices.push(crate::geom::Vertex {
+            p: Pt::new(X0, Y0),
+            bulge: 0.0,
+        });
+        p.ring.closed = false;
+        let r = check(&[p], &[], &no_labels());
+        assert_eq!(r.count(IssueKind::NotClosed), 1, "{:?}", r.issues);
+        assert_eq!(r.issues.len(), 1, "{:?}", r.issues);
+    }
 
     #[test]
     fn neighbours_sharing_a_boundary_are_clean() {

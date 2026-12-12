@@ -56,12 +56,76 @@ pub struct CsvResult {
     pub skipped_header: bool,
 }
 
+/// The decimal separator that goes with a field delimiter: a comma file
+/// uses decimal points, every other layout accepts decimal commas.
+fn decimal_comma_for(delim: Option<char>) -> bool {
+    delim != Some(',')
+}
+
+fn split_fields(line: &str, delim: Option<char>) -> Vec<&str> {
+    match delim {
+        Some(d) => line.split(d).map(|f| f.trim().trim_matches('"')).collect(),
+        None => line.split_whitespace().collect(),
+    }
+}
+
+/// Pick the delimiter under which most sample lines hold at least two
+/// numbers. Ties go to tab, then semicolon, then comma, then whitespace.
+/// `None` means whitespace-separated.
 fn detect_delimiter(lines: &[&str]) -> Option<char> {
-    let sample: Vec<&&str> = lines.iter().filter(|l| !l.trim().is_empty()).take(20).collect();
-    // None means whitespace-separated.
-    ['\t', ';', ',']
-        .into_iter()
-        .find(|&d| !sample.is_empty() && sample.iter().filter(|l| l.contains(d)).count() * 2 >= sample.len())
+    let sample: Vec<&str> = lines
+        .iter()
+        .map(|l| l.trim().trim_start_matches('\u{feff}'))
+        .filter(|l| !l.is_empty() && !l.starts_with('#') && !l.starts_with("//"))
+        .take(50)
+        .collect();
+    let score = |d: Option<char>| {
+        let comma = decimal_comma_for(d);
+        sample
+            .iter()
+            .filter(|l| {
+                let f = split_fields(l, d);
+                f.len() >= 2 && f.iter().filter(|x| parse_num(x, comma).is_some()).count() >= 2
+            })
+            .count()
+    };
+    let mut best = (None, score(None));
+    for d in [',', ';', '\t'] {
+        let s = score(Some(d));
+        if s >= best.1 && s > 0 {
+            best = (Some(d), s);
+        }
+    }
+    best.0
+}
+
+/// In AUTO order, whether a file whose rows are three numbers is point
+/// number, easting, northing (`P,E,N`, the usual total-station export)
+/// rather than easting, northing, height. It is when the first column is
+/// whole numbers and the third column holds map coordinates (10 km or more)
+/// on most rows; heights never reach that.
+fn three_numbers_are_pen(lines: &[&str], delim: Option<char>) -> bool {
+    let comma = decimal_comma_for(delim);
+    let (mut rows, mut pen) = (0usize, 0usize);
+    for l in lines {
+        let l = l.trim().trim_start_matches('\u{feff}');
+        if l.is_empty() || l.starts_with('#') || l.starts_with("//") {
+            continue;
+        }
+        let f = split_fields(l, delim);
+        if f.len() != 3 {
+            continue;
+        }
+        let nums: Vec<Option<f64>> = f.iter().map(|x| parse_num(x, comma)).collect();
+        let (Some(a), Some(_), Some(c)) = (nums[0], nums[1], nums[2]) else {
+            continue;
+        };
+        rows += 1;
+        if a.fract() == 0.0 && c.abs() >= 10_000.0 {
+            pen += 1;
+        }
+    }
+    rows > 0 && pen * 2 > rows
 }
 
 fn parse_num(s: &str, decimal_comma: bool) -> Option<f64> {
@@ -81,7 +145,8 @@ fn parse_num(s: &str, decimal_comma: bool) -> Option<f64> {
 pub fn parse(text: &str, order: Order) -> CsvResult {
     let lines: Vec<&str> = text.lines().collect();
     let delim = detect_delimiter(&lines);
-    let decimal_comma = matches!(delim, Some(';') | Some('\t') | None);
+    let decimal_comma = decimal_comma_for(delim);
+    let pen_file = order == Order::Auto && three_numbers_are_pen(&lines, delim);
     let mut out = CsvResult::default();
     let mut first_data = true;
     let mut auto_counter = 0usize;
@@ -91,15 +156,13 @@ pub fn parse(text: &str, order: Order) -> CsvResult {
         if line.is_empty() || line.starts_with('#') || line.starts_with("//") {
             continue;
         }
-        let fields: Vec<&str> = match delim {
-            Some(d) => line.split(d).map(|f| f.trim().trim_matches('"')).collect(),
-            None => line.split_whitespace().collect(),
-        };
+        let fields: Vec<&str> = split_fields(line, delim);
         let num = |k: usize| fields.get(k).and_then(|f| parse_num(f, decimal_comma));
         let resolved = match order {
-            // Up to three numeric columns: E N [Z]. Anything longer, or a
-            // non-numeric first column, carries a point name first.
-            Order::Auto if num(0).is_some() && fields.len() <= 3 => Order::Enz,
+            // Up to three numeric columns: E N [Z], unless the file reads as
+            // P E N. Anything longer, or a non-numeric first column, carries
+            // a point name first.
+            Order::Auto if num(0).is_some() && fields.len() <= 3 && !pen_file => Order::Enz,
             Order::Auto => Order::Penzd,
             o => o,
         };
@@ -201,6 +264,42 @@ mod tests {
         assert_eq!(r.points.len(), 2);
         assert_eq!(r.errors.len(), 1);
         assert_eq!(r.errors[0].line, 3);
+    }
+
+    #[test]
+    fn three_numbers_with_map_coordinates_are_pen() {
+        let r = parse("1,236205.153,817191.178\n2,236215.153,817191.178\n", Order::Auto);
+        assert!(r.errors.is_empty(), "{:?}", r.errors);
+        assert_eq!(r.points[0].name, "1");
+        assert_eq!(r.points[0].e, 236205.153);
+        assert_eq!(r.points[0].n, 817191.178);
+        assert_eq!(r.points[0].z, None);
+        // E N Z stays E N Z: the third column is a height.
+        let r = parse("236205,817191,12.5\n236215,817191,12.4\n", Order::Auto);
+        assert_eq!(r.points[0].e, 236205.0);
+        assert_eq!(r.points[0].z, Some(12.5));
+    }
+
+    #[test]
+    fn spaces_with_decimal_commas() {
+        let r = parse(
+            "BT1 236205,153 817191,178 12,5\nBT2 236215,153 817191,178 12,4\n",
+            Order::Auto,
+        );
+        assert!(r.errors.is_empty(), "{:?}", r.errors);
+        assert_eq!(r.points.len(), 2);
+        assert_eq!(r.points[0].name, "BT1");
+        assert_eq!(r.points[0].e, 236205.153);
+        assert_eq!(r.points[0].z, Some(12.5));
+    }
+
+    #[test]
+    fn semicolons_in_a_comma_file_description() {
+        let r = parse("A,1.5,2.5,3,pagar; tembok\nB,4.5,5.5,6,x; y\n", Order::Auto);
+        assert!(r.errors.is_empty(), "{:?}", r.errors);
+        assert_eq!(r.points.len(), 2);
+        assert_eq!(r.points[0].e, 1.5);
+        assert_eq!(r.points[0].description, "pagar; tembok");
     }
 
     #[test]

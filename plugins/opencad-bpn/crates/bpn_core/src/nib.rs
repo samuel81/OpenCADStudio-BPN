@@ -19,6 +19,12 @@ pub fn normalize(text: &str) -> String {
 }
 
 /// Remove the MTEXT inline codes plain-text consumers do not want.
+///
+/// Codes with a value end at `;` (`\f…;`, `\H…;`, `\C…;`, `\p…;` and so on)
+/// and are dropped whole. Switches with no value (`\L`, `\l`, `\O`, `\o`,
+/// `\K`, `\k`, `\N`) are dropped and the text after them kept. `\P` and
+/// `\~` become spaces, `\U+XXXX` becomes its character, and a stacked
+/// fraction `\S1/2;` keeps its parts with a space between.
 pub fn strip_mtext_codes(text: &str) -> String {
     let mut out = String::with_capacity(text.len());
     let mut chars = text.chars().peekable();
@@ -26,11 +32,32 @@ pub fn strip_mtext_codes(text: &str) -> String {
         match c {
             '{' | '}' => {}
             '\\' => match chars.next() {
-                Some('P') | Some('p') => out.push(' '),
+                Some('P') | Some('~') => out.push(' '),
                 Some('\\') => out.push('\\'),
                 Some('{') => out.push('{'),
                 Some('}') => out.push('}'),
-                // \f…; \H…; \C…; \T…; \Q…; \W…; \A…; — skip to ';'.
+                Some('L' | 'l' | 'O' | 'o' | 'K' | 'k' | 'N') => {}
+                Some('U') if chars.peek() == Some(&'+') => {
+                    chars.next();
+                    let hex: String = (0..4).filter_map(|_| chars.next()).collect();
+                    match u32::from_str_radix(&hex, 16).ok().and_then(char::from_u32) {
+                        Some(ch) => out.push(ch),
+                        None => {
+                            out.push_str("\\U+");
+                            out.push_str(&hex);
+                        }
+                    }
+                }
+                Some('S') => {
+                    for d in chars.by_ref() {
+                        match d {
+                            ';' => break,
+                            '/' | '^' | '#' => out.push(' '),
+                            _ => out.push(d),
+                        }
+                    }
+                }
+                // \f…; \H…; \C…; \T…; \Q…; \W…; \A…; \p…; and others: skip to ';'.
                 Some(_) => {
                     for d in chars.by_ref() {
                         if d == ';' {
@@ -114,6 +141,23 @@ mod tests {
         assert_eq!(normalize(" 10-01 02 03 00001 "), "1001020300001");
         assert_eq!(normalize("{\\fArial|b1;10.01}\\P00001"), "100100001");
         assert_eq!(normalize("JALAN"), "");
+    }
+
+    #[test]
+    fn mtext_switches_keep_their_text() {
+        assert_eq!(normalize("\\L317101000100007\\l"), "317101000100007");
+        assert_eq!(normalize("\\O12\\o\\K34\\k"), "1234");
+        assert_eq!(normalize("10\\~01"), "1001");
+        assert_eq!(normalize("{\\H2.5x;\\C1;31.71}\\P0001"), "31710001");
+        assert_eq!(
+            normalize("\\pxi-3,l3,t4;31710001"),
+            "31710001",
+            "paragraph codes leak no digits"
+        );
+        assert_eq!(normalize("\\U+0033\\U+0031"), "31");
+        assert_eq!(strip_mtext_codes("NIB \\S1/2;"), "NIB 1 2");
+        assert_eq!(strip_mtext_codes("A\\\\B"), "A\\B");
+        assert_eq!(strip_mtext_codes("trailing \\"), "trailing ");
     }
 
     #[test]

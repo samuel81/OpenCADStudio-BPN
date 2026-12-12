@@ -16,7 +16,9 @@ use bpn_core::nib::{self, NibScheme};
 use bpn_core::survey;
 use bpn_core::tm3::{format_dms, rezone, Tm3Zone};
 use bpn_core::topology::{self, CheckConfig, IssueKind, LabelInput, ParcelInput};
-use ocs_plugin_api::host::{EntityType, GeoLocation, Handle, HostApi, HostSettingValue, ReaderEntityKind};
+use ocs_plugin_api::host::{
+    CommandRequest, EntityType, GeoLocation, Handle, HostApi, HostSettingValue, ReaderEntityKind,
+};
 
 /// Chord tolerance used when arcs are straightened for point tests.
 const SAGITTA: f64 = 0.005;
@@ -46,6 +48,7 @@ pub const HELP: &[(&str, &str)] = &[
     ("BPNDIM", "write side lengths along each parcel boundary"),
     ("BPNNOTITIK", "number the corners clockwise and mark them"),
     ("BPNTABEL", "place the coordinate table of the selected parcel"),
+    ("BPNKKP [STATUS|NIB nib]", "KKP Web connection point: offline in this build, makes no server calls"),
 ];
 
 pub fn verbs() -> impl Iterator<Item = &'static str> {
@@ -92,6 +95,18 @@ impl Ctx {
     fn fmt(&self, v: f64) -> String {
         annotate::format_metres(v, self.settings.decimals, self.settings.decimal_comma)
     }
+    /// The parcels to annotate, with repeated vertices removed so a closing
+    /// vertex drawn on top of the first is not numbered or measured twice.
+    fn annotation_parcels(&self, host: &mut dyn HostApi, verb: &str) -> Vec<doc::Parcel> {
+        let (mut parcels, from_selection) = doc::parcels(host, &self.layers);
+        if from_selection && verb != "BPNTABEL" {
+            say_selection_only(host, verb, parcels.len());
+        }
+        for p in &mut parcels {
+            p.ring = p.ring.simplified(self.settings.eps);
+        }
+        parcels
+    }
 }
 
 /// Run one command line. Returns `false` when the verb is not ours.
@@ -125,6 +140,7 @@ pub fn run(host: &mut dyn HostApi, cmd: &str) -> bool {
         "BPNDIM" => dim(host, &ctx),
         "BPNNOTITIK" => notitik(host, &ctx),
         "BPNTABEL" => tabel(host, &ctx),
+        "BPNKKP" => kkp_cmd(host, &*crate::kkp::service(), args),
         _ => host.push_error(&format!("{verb}: unknown BPN command. Type BPNHELP for the list.")),
     }
     true
@@ -172,22 +188,34 @@ pub const CLASSIC_PROFILE: &[&str] = &[
 ];
 
 fn classic(host: &mut dyn HostApi, args: &str) {
-    let background = if args.trim().eq_ignore_ascii_case("BLACK") {
+    let black = args.trim().eq_ignore_ascii_case("BLACK");
+    let background = if black {
         "BACKGROUND BLACK"
     } else {
         "BACKGROUND CLASSIC"
     };
     let mut failed = Vec::new();
     for line in std::iter::once(background).chain(CLASSIC_PROFILE.iter().copied()) {
-        if !host.execute_command(line) {
+        // Quietly: fourteen SETVAR echoes would bury the summary below.
+        let ok = match host.run_command(CommandRequest::RunQuiet { line: line.to_string() }) {
+            Ok(outcome) => outcome.error.is_none(),
+            Err(e) if e.contains("not supported") => host.execute_command(line),
+            Err(_) => false,
+        };
+        if !ok {
             failed.push(line);
         }
     }
-    host.push_output("Classic look on: menu bar and toolbars, dark model space, full-screen crosshair,");
+    let space = if black { "black" } else { "dark" };
+    host.push_output(&format!(
+        "Classic look on: menu bar and toolbars, {space} model space, full-screen crosshair,"
+    ));
     host.push_output("  object snaps END MID CEN NODE INT PERP, decimal metres to 3 places, angles in d°m's\".");
-    host.push_output(
-        "  WSCURRENT RIBBON brings the ribbon (and its BPN tab) back; BPNCLASSIC BLACK uses a black background.",
-    );
+    host.push_output(if black {
+        "  WSCURRENT RIBBON brings the ribbon (and its BPN tab) back; BPNCLASSIC alone uses the classic dark background."
+    } else {
+        "  WSCURRENT RIBBON brings the ribbon (and its BPN tab) back; BPNCLASSIC BLACK uses a black background."
+    });
     if !failed.is_empty() {
         host.push_error(&format!("This OpenCADStudio build did not take: {}", failed.join(", ")));
     }
@@ -293,7 +321,10 @@ fn layers(host: &mut dyn HostApi, ctx: &mut Ctx, args: &str) {
         ctx.layers = ctx.settings.layers();
     }
     let added = doc::ensure_layers(host, &ctx.layers);
-    host.push_output(&format!("BPN layers ({added} new):"));
+    host.push_output(&format!(
+        "BPN layers: {} in all, {added} added now:",
+        ctx.layers.layers.len()
+    ));
     for l in &ctx.layers.layers {
         host.push_output(&format!(
             "  {:<22} colour {:<3} {}{}",
@@ -424,13 +455,18 @@ fn convert_with_gdal(host: &mut dyn HostApi, src: &Path) -> Option<PathBuf> {
         .map(|s| s.to_string_lossy().into_owned())
         .unwrap_or_else(|| "basemap".into());
     let out = src.with_file_name(format!("{stem}_bpn.tif"));
-    if out.is_file() {
+    let modified = |p: &Path| std::fs::metadata(p).and_then(|m| m.modified()).ok();
+    if out.is_file() && modified(&out) >= modified(src) {
         host.push_info(&format!(
             "BPNBASEMAP: using the GeoTIFF converted earlier, {}",
             out.display()
         ));
         return Some(out);
     }
+    // Write beside it under another name and rename at the end, so a stopped
+    // conversion never leaves a half-written file that a later run would use.
+    let part = src.with_file_name(format!("{stem}_bpn.part.tif"));
+    let _ = std::fs::remove_file(&part);
     host.push_info(&format!("BPNBASEMAP: converting with {} …", gdal.display()));
     let t0 = Instant::now();
     let result = std::process::Command::new(&gdal)
@@ -445,10 +481,15 @@ fn convert_with_gdal(host: &mut dyn HostApi, src: &Path) -> Option<PathBuf> {
             "BIGTIFF=IF_SAFER",
         ])
         .arg(src)
-        .arg(&out)
+        .arg(&part)
         .output();
+    let result = result.map(|o| {
+        let ok = o.status.success() && part.is_file() && std::fs::rename(&part, &out).is_ok();
+        (ok, o)
+    });
+    let _ = std::fs::remove_file(&part);
     match result {
-        Ok(o) if o.status.success() && out.is_file() => {
+        Ok((true, _)) => {
             host.push_info(&format!(
                 "  done in {:.1} s → {}",
                 t0.elapsed().as_secs_f64(),
@@ -456,7 +497,7 @@ fn convert_with_gdal(host: &mut dyn HostApi, src: &Path) -> Option<PathBuf> {
             ));
             Some(out)
         }
-        Ok(o) => {
+        Ok((false, o)) => {
             let err = String::from_utf8_lossy(&o.stderr);
             let tail: Vec<&str> = err.lines().rev().take(3).collect();
             host.push_error(&format!(
@@ -464,7 +505,9 @@ fn convert_with_gdal(host: &mut dyn HostApi, src: &Path) -> Option<PathBuf> {
                 tail.into_iter().rev().collect::<Vec<_>>().join(" / ")
             ));
             if err.contains("not recognized") || err.contains("not supported") {
-                host.push_output("  Your GDAL has no ECW driver. QGIS/OSGeo4W builds usually include it.");
+                host.push_output(
+                    "  Either the file is damaged, or your GDAL cannot read this format (many GDAL builds have no ECW driver; QGIS/OSGeo4W builds usually do).",
+                );
             }
             None
         }
@@ -475,19 +518,45 @@ fn convert_with_gdal(host: &mut dyn HostApi, src: &Path) -> Option<PathBuf> {
     }
 }
 
-fn world_file_for(img: &Path) -> Option<PathBuf> {
-    let ext = img.extension()?.to_string_lossy().to_ascii_lowercase();
-    let short: String = match ext.as_str() {
-        "tif" | "tiff" => "tfw".into(),
-        "jpg" | "jpeg" => "jgw".into(),
-        "png" => "pgw".into(),
-        "bmp" => "bpw".into(),
-        _ => format!("{}w", &ext[..1]),
-    };
-    [short.as_str(), "wld"]
-        .iter()
+/// The world file next to an image, if there is one. Tries the short form
+/// (first and last letter of the extension plus `w`: `.tfw`, `.jgw`,
+/// `.pgw`, `.gfw`), the long form (extension plus `w`: `.tiffw`), and
+/// `.wld`, each in lower and upper case.
+pub fn world_file_for(img: &Path) -> Option<PathBuf> {
+    world_file_names(img)
+        .into_iter()
         .map(|e| img.with_extension(e))
         .find(|p| p.is_file())
+}
+
+/// Candidate world-file extensions for an image, in the order they are tried.
+pub fn world_file_names(img: &Path) -> Vec<String> {
+    let ext = img
+        .extension()
+        .map(|e| e.to_string_lossy().to_lowercase())
+        .unwrap_or_default();
+    let chars: Vec<char> = ext.chars().collect();
+    let mut names = Vec::new();
+    if let (Some(first), Some(last)) = (chars.first(), chars.last()) {
+        names.push(format!("{first}{last}w"));
+        if chars.len() == 4 {
+            // .tiff → .tfw, .jpeg → .jgw: first, third, w.
+            names.push(format!("{first}{}w", chars[2]));
+        }
+        names.push(format!("{ext}w"));
+    }
+    names.push("wld".into());
+    let mut all = Vec::new();
+    for n in names {
+        let upper = n.to_uppercase();
+        if !all.contains(&n) {
+            all.push(n);
+        }
+        if !all.contains(&upper) {
+            all.push(upper);
+        }
+    }
+    all
 }
 
 fn basemap(host: &mut dyn HostApi, ctx: &Ctx, args: &str) {
@@ -518,7 +587,11 @@ fn basemap(host: &mut dyn HostApi, ctx: &Ctx, args: &str) {
         .extension()
         .map(|e| e.to_string_lossy().to_ascii_lowercase())
         .unwrap_or_default();
+    // Where the image goes: the GeoTIFF tags first, then a world file, as
+    // GDAL reads it.
     let mut epsg = None;
+    let mut geographic = false;
+    let mut placement: Option<geotiff::Affine> = None;
     if matches!(ext.as_str(), "tif" | "tiff") {
         match std::fs::File::open(&path)
             .map_err(|e| e.to_string())
@@ -526,24 +599,60 @@ fn basemap(host: &mut dyn HostApi, ctx: &Ctx, args: &str) {
         {
             Ok(info) => {
                 epsg = info.epsg();
-                if let (Some(w), Some(hh)) = (info.width, info.height) {
-                    let px = info
-                        .pixel_scale
-                        .map(|(sx, _)| format!(", {sx} m/pixel"))
-                        .unwrap_or_default();
-                    host.push_info(&format!("BPNBASEMAP: {w} × {hh} pixels{px}"));
+                geographic = info.is_geographic();
+                placement = info.affine();
+            }
+            Err(e) => host.push_info(&format!("BPNBASEMAP: could not read the GeoTIFF tags ({e}).")),
+        }
+    }
+    let mut from_world_file = None;
+    if placement.is_none() {
+        if let Some(wf) = world_file_for(&path) {
+            match std::fs::read_to_string(&wf)
+                .ok()
+                .and_then(|t| geotiff::parse_world_file(&t))
+            {
+                Some(w) => {
+                    placement = Some(geotiff::Affine::from_world_file(w));
+                    from_world_file = Some(wf);
                 }
-                if info.tiepoint.is_none() && !info.has_transformation && world_file_for(&path).is_none() {
-                    host.push_error("BPNBASEMAP: the image has no georeference (no GeoTIFF tags, no world file). It will be placed by hand.");
+                None => {
+                    host.push_error(&format!(
+                        "BPNBASEMAP: {} is not a world file (it needs six numbers).",
+                        wf.display()
+                    ));
+                    return;
                 }
             }
-            Err(e) => host.push_info(&format!(
-                "BPNBASEMAP: could not read the GeoTIFF tags ({e}); attaching anyway."
-            )),
         }
-    } else if world_file_for(&path).is_none() {
-        host.push_error("BPNBASEMAP: no world file next to the image, so it will be placed by hand.");
     }
+    let Some(placement) = placement else {
+        host.push_error(&format!(
+            "BPNBASEMAP: {} has no georeference (no GeoTIFF tags and no world file), so it cannot be placed by its coordinates.",
+            path.display()
+        ));
+        host.push_output("  Put its world file (.tfw, .jgw, .pgw …) next to it, or place it by hand with IMAGEATTACH.");
+        return;
+    };
+    if !placement.is_usable() {
+        host.push_error(
+            "BPNBASEMAP: the image's rows run northwards or its pixels have no size, which this command does not place.",
+        );
+        host.push_output(&format!(
+            "  Make a north-up copy first:  gdalwarp -co TILED=YES \"{}\" northup.tif",
+            path.display()
+        ));
+        return;
+    }
+
+    // The image must be in the drawing's coordinate system to line up.
+    let warp = |host: &mut dyn HostApi, z: Tm3Zone, out: &str| {
+        host.push_output(&format!(
+            "  Reproject it first:  gdalwarp -t_srs EPSG:{} -r bilinear -co TILED=YES \"{}\" {out}",
+            z.epsg(),
+            path.display()
+        ));
+    };
     match ctx.settings.zone {
         Some(z) => match geotiff::compare(epsg, z) {
             CrsMatch::Same => host.push_info(&format!(
@@ -552,31 +661,31 @@ fn basemap(host: &mut dyn HostApi, ctx: &Ctx, args: &str) {
             )),
             CrsMatch::OtherTm3Zone(other) => {
                 host.push_error(&format!(
-                    "BPNBASEMAP: the image is in TM-3 {other}, but the drawing is in {z}. It will not line up."
+                    "BPNBASEMAP: the image is in TM-3 {other}, but the drawing is in {z}, so it would not line up. Nothing was attached."
                 ));
-                host.push_output(&format!(
-                    "  Reproject it first:  gdalwarp -t_srs EPSG:{} -r bilinear -co TILED=YES \"{}\" out_{}.tif",
-                    z.epsg(),
-                    path.display(),
-                    z.epsg()
-                ));
+                return warp(host, z, &format!("out_{}.tif", z.epsg()));
             }
             CrsMatch::Other(code) => {
                 host.push_error(&format!(
-                    "BPNBASEMAP: the image is in EPSG:{code}, not the drawing's TM-3 {z} (EPSG:{}).",
+                    "BPNBASEMAP: the image is in EPSG:{code}{}, not the drawing's TM-3 {z} (EPSG:{}). Nothing was attached.",
+                    if geographic { " (latitude/longitude)" } else { "" },
                     z.epsg()
                 ));
-                host.push_output(&format!(
-                    "  Reproject it first:  gdalwarp -t_srs EPSG:{} -r bilinear -co TILED=YES \"{}\" out.tif",
-                    z.epsg(),
-                    path.display()
-                ));
+                return warp(host, z, &format!("out_{}.tif", z.epsg()));
             }
-            CrsMatch::Unknown => host.push_info(
-                "BPNBASEMAP: the image does not say its coordinate system; it is assumed to match the drawing.",
-            ),
+            CrsMatch::Unknown => host.push_info(&format!(
+                "BPNBASEMAP: the image does not say its coordinate system; its coordinates are taken as TM-3 {z}."
+            )),
         },
         None => {
+            if geographic {
+                host.push_error(&format!(
+                    "BPNBASEMAP: the image is in latitude/longitude (EPSG:{}), which does not fit a drawing in metres. Nothing was attached.",
+                    epsg.unwrap_or_default()
+                ));
+                host.push_output("  Set the zone with BPNZONE, then reproject the image to it with gdalwarp -t_srs EPSG:<zone code>.");
+                return;
+            }
             if let Some(z) = epsg.and_then(|c| Tm3Zone::from_epsg(c as u32)) {
                 host.push_info(&format!(
                     "BPNBASEMAP: the image is in TM-3 {z}. Type BPNZONE {z} to use that zone for this drawing."
@@ -586,24 +695,79 @@ fn basemap(host: &mut dyn HostApi, ctx: &Ctx, args: &str) {
             }
         }
     }
+
+    // Attach it on the basemap layer at its place; the host reads the file
+    // and makes the image definition.
     doc::ensure_layer(host, &ctx.layers, LayerRole::Basemap);
     let layer = ctx.layer(LayerRole::Basemap);
-    let previous = host.system_variable("CLAYER");
-    let switched = host
-        .set_system_variable("CLAYER", HostSettingValue::Text(layer.clone()))
-        .is_ok();
-    if host.execute_command(&format!("IMAGEATTACH \"{}\"", path.display())) {
-        if switched {
-            let back = match previous {
-                Some(HostSettingValue::Text(t)) => format!(" (it was {t})"),
-                _ => String::new(),
-            };
-            host.push_output(&format!("Press Enter for <Georeferenced> placement. The current layer is now {layer}{back}; switch back before drawing."));
-        } else {
-            host.push_output("Press Enter for <Georeferenced> placement.");
+    let file = std::fs::canonicalize(&path).unwrap_or_else(|_| path.clone());
+    let file = file.to_string_lossy().trim_start_matches(r"\\?\").to_string();
+    let (_, u, v) = placement.placement(0.0);
+    let (x0, y0) = placement.at(0.0, 0.0);
+    let image = doc::raster_image(&layer, &file, Pt::new(x0, y0), Pt::new(u.0, u.1), Pt::new(v.0, v.1));
+    host.begin_undo_group("BPNBASEMAP");
+    let handle = host.add_entity(image);
+    if handle.is_null() {
+        host.end_undo_group();
+        host.push_error(&format!(
+            "BPNBASEMAP: OpenCADStudio could not open {file} as a picture. TIFF, PNG, JPEG and BMP work; convert other formats to GeoTIFF."
+        ));
+        return;
+    }
+    // Only now is the picture's height in pixels known: move the host's own
+    // copy (it carries the image definition the host made) down to its
+    // bottom-left corner.
+    let mut placed = None;
+    if let Some((_, EntityType::RasterImage(mut r))) = doc::fetch(host, &[handle]).pop() {
+        let (cols, rows) = (r.size.x, r.size.y);
+        if rows > 0.0 && r.definition_handle.is_some_and(|h| !h.is_null()) {
+            let ((llx, lly), _, _) = placement.placement(rows);
+            r.insertion_point = ocs_plugin_api::host::acadrust::types::Vector3::new(llx, lly, 0.0);
+            if host.update_entity(EntityType::RasterImage(r)) {
+                placed = Some((cols, rows, llx, lly));
+            }
         }
+    }
+    host.end_undo_group();
+    let Some((cols, rows, llx, lly)) = placed else {
+        host.push_error(
+            "BPNBASEMAP: the image was attached but could not be moved to its place; undo it (U) and report this.",
+        );
+        return;
+    };
+    let (sx, sy) = placement.pixel_size();
+    let unit = if geographic { "°" } else { " m" };
+    let name = path
+        .file_name()
+        .map(|n| n.to_string_lossy().into_owned())
+        .unwrap_or_default();
+    let (x1, y1) = placement.at(cols, 0.0);
+    host.push_output(&format!(
+        "BPNBASEMAP: {name} on {layer}, {cols} × {rows} pixels of {}{unit}{}, from X {} Y {} to X {} Y {}{}.",
+        trim_number(sx),
+        if (sx - sy).abs() > 1e-9 * sx.max(sy) {
+            format!(" × {}{unit}", trim_number(sy))
+        } else {
+            String::new()
+        },
+        trim_number(llx),
+        trim_number(lly),
+        trim_number(x1),
+        trim_number(y1),
+        from_world_file
+            .map(|w| format!(" (world file {})", w.file_name().unwrap_or_default().to_string_lossy()))
+            .unwrap_or_default()
+    ));
+}
+
+/// A number with at most four decimals and no trailing zeros.
+fn trim_number(v: f64) -> String {
+    let s = format!("{v:.4}");
+    let s = s.trim_end_matches('0').trim_end_matches('.');
+    if s == "-0" {
+        "0".into()
     } else {
-        host.push_error(&format!("BPNBASEMAP: IMAGEATTACH refused {}", path.display()));
+        s.into()
     }
 }
 
@@ -611,14 +775,28 @@ fn basemap(host: &mut dyn HostApi, ctx: &Ctx, args: &str) {
 /// negative).
 pub fn parse_latlon(token: &str) -> Option<f64> {
     let t = token.trim();
-    let (body, sign) = match t.chars().last()? {
-        'N' | 'E' => (&t[..t.len() - 1], 1.0),
-        'S' | 'W' if t.len() > 1 && !t[..t.len() - 1].ends_with(|c: char| c.is_ascii_alphabetic()) => {
-            (&t[..t.len() - 1], -1.0)
+    let last = t.chars().last()?;
+    let body = &t[..t.len() - last.len_utf8()];
+    let sign = match last.to_ascii_uppercase() {
+        'N' | 'E' => 1.0,
+        'W' => -1.0,
+        // A final S is south unless it is the seconds mark of d/m/s
+        // notation ("6d10m31.4s"); "6d10m31.4sS" is south again.
+        'S' => {
+            let letter_dms = body.contains(['d', 'D', 'm', 'M']);
+            if letter_dms && body.ends_with(|c: char| c.is_ascii_digit() || c == '.' || c == ',') {
+                return survey::parse_angle(t);
+            }
+            -1.0
         }
-        _ => (t, 1.0),
+        _ => return survey::parse_angle(t),
     };
-    survey::parse_angle(body).map(|v| v * sign)
+    let v = survey::parse_angle(body)?;
+    // "-6.1S" says south twice; refuse it rather than guess.
+    if v < 0.0 {
+        return None;
+    }
+    Some(v * sign)
 }
 
 fn geo(host: &mut dyn HostApi, ctx: &mut Ctx, args: &str) {
@@ -693,8 +871,18 @@ fn geo(host: &mut dyn HostApi, ctx: &mut Ctx, args: &str) {
         p.easting,
         p.northing,
         p.scale,
-        format_dms(p.convergence_deg, '+', '-', 1)
+        signed_dms(p.convergence_deg)
     ));
+}
+
+/// An angle as -0°02'06.7" (a minus sign in front, none for zero).
+fn signed_dms(v: f64) -> String {
+    let s = format_dms(v.abs(), ' ', ' ', 1).trim_end().to_string();
+    if v < 0.0 && s != "0°00'00.0\"" {
+        format!("-{s}")
+    } else {
+        s
+    }
 }
 
 fn label(host: &mut dyn HostApi, ctx: &Ctx) {
@@ -771,11 +959,25 @@ fn rezone_cmd(host: &mut dyn HostApi, ctx: &mut Ctx, args: &str) {
         ));
     }
     if !skipped.is_empty() {
-        let list: Vec<String> = skipped.iter().map(|(k, n)| format!("{n} {k}")).collect();
-        host.push_info(&format!(
-            "  not moved: {} (move those by hand, or explode them first)",
-            list.join(", ")
-        ));
+        let mut list: Vec<String> = skipped
+            .iter()
+            .filter(|(k, _)| **k != "image(s)")
+            .map(|(k, n)| format!("{n} {k}"))
+            .collect();
+        list.sort();
+        if !list.is_empty() {
+            host.push_info(&format!(
+                "  not moved: {} (move those by hand, or explode them first)",
+                list.join(", ")
+            ));
+        }
+        if skipped.contains_key("image(s)") {
+            host.push_info(&format!(
+                "  not moved: {} image(s). An image cannot be shifted into another zone: reproject it with gdalwarp -t_srs EPSG:{} and attach it again with BPNBASEMAP.",
+                skipped["image(s)"],
+                to.epsg()
+            ));
+        }
     }
 }
 
@@ -786,6 +988,7 @@ fn kind_name(e: &EntityType) -> &'static str {
         EntityType::Dimension(_) => "dimension(s)",
         EntityType::Spline(_) => "spline(s)",
         EntityType::Ellipse(_) => "ellipse(s)",
+        EntityType::RasterImage(_) => "image(s)",
         _ => "other object(s)",
     }
 }
@@ -810,9 +1013,20 @@ fn no_parcels(host: &mut dyn HostApi, ctx: &Ctx, verb: &str) {
     ));
 }
 
+/// A command that found a selection works on it alone. BPNCHECK leaves the
+/// problem parcels selected, so say it every time rather than surprise anyone.
+fn say_selection_only(host: &mut dyn HostApi, verb: &str, n: usize) {
+    host.push_info(&format!(
+        "{verb}: working on the {n} selected parcel(s) only. Clear the selection (Esc) to work on every parcel."
+    ));
+}
+
 fn check(host: &mut dyn HostApi, ctx: &Ctx) {
     let t0 = Instant::now();
     let (parcels, from_sel) = doc::parcels(host, &ctx.layers);
+    if from_sel {
+        say_selection_only(host, "BPNCHECK", parcels.len());
+    }
     if parcels.is_empty() {
         return no_parcels(host, ctx, "BPNCHECK");
     }
@@ -892,11 +1106,30 @@ fn check(host: &mut dyn HostApi, ctx: &Ctx) {
         }
         return;
     }
-    for (kind, n) in report.tally() {
-        host.push_output(&format!(
-            "  {:<28} {n}",
-            format!("{} / {}", kind.name_id(), kind.name())
-        ));
+    let tally = report.tally();
+    let names: Vec<String> = tally
+        .iter()
+        .map(|(kind, _)| format!("{} / {}", kind.name_id(), kind.name()))
+        .collect();
+    let width = names.iter().map(|n| n.chars().count()).max().unwrap_or(0);
+    for ((kind, n), name) in tally.iter().zip(&names) {
+        let pad = " ".repeat(width - name.chars().count());
+        // A gap is marked at each corner that sits near the neighbour, so one
+        // gap between two parcels usually shows as several markers.
+        let note = if *kind == IssueKind::Gap {
+            let mut pairs: Vec<(u64, u64)> = report
+                .issues
+                .iter()
+                .filter(|i| i.kind == IssueKind::Gap && i.parcels.len() == 2)
+                .map(|i| (i.parcels[0].min(i.parcels[1]), i.parcels[0].max(i.parcels[1])))
+                .collect();
+            pairs.sort_unstable();
+            pairs.dedup();
+            format!(" corner(s), between {} pair(s) of parcels", pairs.len())
+        } else {
+            String::new()
+        };
+        host.push_output(&format!("  {name}{pad}  {n}{note}"));
     }
     if report.issues.len() > MAX_MARKERS {
         host.push_info(&format!("  Only the first {MAX_MARKERS} problems are marked."));
@@ -931,28 +1164,10 @@ fn clear_errors(host: &mut dyn HostApi, ctx: &Ctx) {
     host.push_output(&format!("BPNCLEARERR: removed {n} marker object(s)."));
 }
 
-/// Vertex indices that survive duplicate removal, and the closed flag.
-pub fn clean_ring(ring: &bpn_core::geom::Ring, eps: f64, gap_tol: f64) -> (Vec<usize>, bool) {
-    let mut keep: Vec<usize> = Vec::with_capacity(ring.vertices.len());
-    for (i, v) in ring.vertices.iter().enumerate() {
-        match keep.last() {
-            Some(&j) if ring.vertices[j].p.dist(v.p) <= eps => {}
-            _ => keep.push(i),
-        }
-    }
-    let mut closed = ring.closed;
-    if keep.len() >= 3 {
-        let first = ring.vertices[keep[0]].p;
-        let last = ring.vertices[*keep.last().unwrap()].p;
-        let gap = first.dist(last);
-        if closed && gap <= eps {
-            keep.pop();
-        } else if !closed && gap <= gap_tol {
-            keep.pop();
-            closed = true;
-        }
-    }
-    (keep, closed)
+/// Vertices that survive duplicate removal (with the bulge each keeps), and
+/// the closed flag.
+pub fn clean_ring(ring: &bpn_core::geom::Ring, eps: f64, gap_tol: f64) -> (Vec<(usize, f64)>, bool) {
+    ring.dedupe_plan(eps, gap_tol)
 }
 
 /// An order-independent key for a ring, at 1 mm.
@@ -983,7 +1198,10 @@ fn ring_key(ring: &bpn_core::geom::Ring) -> Vec<(i64, i64, i64)> {
 }
 
 fn clean(host: &mut dyn HostApi, ctx: &Ctx) {
-    let (parcels, _) = doc::parcels(host, &ctx.layers);
+    let (parcels, from_selection) = doc::parcels(host, &ctx.layers);
+    if from_selection {
+        say_selection_only(host, "BPNCLEAN", parcels.len());
+    }
     let (eps, tol) = (ctx.settings.eps, ctx.settings.gap_tol);
     let mut closed_n = 0;
     let mut dup_vertices = 0;
@@ -998,7 +1216,13 @@ fn clean(host: &mut dyn HostApi, ctx: &Ctx) {
         }
         let changed = keep.len() != p.ring.vertices.len() || closed != p.ring.closed;
         let ring_after = bpn_core::geom::Ring {
-            vertices: keep.iter().map(|&i| p.ring.vertices[i]).collect(),
+            vertices: keep
+                .iter()
+                .map(|&(i, bulge)| bpn_core::geom::Vertex {
+                    p: p.ring.vertices[i].p,
+                    bulge,
+                })
+                .collect(),
             closed,
         };
         if !seen.insert(ring_key(&ring_after)) {
@@ -1098,7 +1322,7 @@ fn inner_point(p: &Parcel) -> Option<Pt> {
 }
 
 fn centroid(host: &mut dyn HostApi, ctx: &Ctx) {
-    let (parcels, _) = doc::parcels(host, &ctx.layers);
+    let parcels = ctx.annotation_parcels(host, "BPNCENTROID");
     if parcels.is_empty() {
         return no_parcels(host, ctx, "BPNCENTROID");
     }
@@ -1164,7 +1388,7 @@ fn nib_cmd(host: &mut dyn HostApi, ctx: &mut Ctx, args: &str) {
         }
         save(host, &ctx.settings);
     }
-    let (parcels, _) = doc::parcels(host, &ctx.layers);
+    let parcels = ctx.annotation_parcels(host, "BPNNIB");
     if parcels.is_empty() {
         return no_parcels(host, ctx, "BPNNIB");
     }
@@ -1247,7 +1471,7 @@ fn nib_cmd(host: &mut dyn HostApi, ctx: &mut Ctx, args: &str) {
 // ── Parcel annotation ───────────────────────────────────────────────────
 
 fn area(host: &mut dyn HostApi, ctx: &Ctx) {
-    let (parcels, _) = doc::parcels(host, &ctx.layers);
+    let parcels = ctx.annotation_parcels(host, "BPNAREA");
     if parcels.is_empty() {
         return no_parcels(host, ctx, "BPNAREA");
     }
@@ -1298,7 +1522,7 @@ fn add_annotations(host: &mut dyn HostApi, ctx: &Ctx, role: LayerRole, label: &s
 }
 
 fn luas(host: &mut dyn HostApi, ctx: &Ctx) {
-    let (parcels, _) = doc::parcels(host, &ctx.layers);
+    let parcels = ctx.annotation_parcels(host, "BPNLUAS");
     if parcels.is_empty() {
         return no_parcels(host, ctx, "BPNLUAS");
     }
@@ -1315,24 +1539,54 @@ fn luas(host: &mut dyn HostApi, ctx: &Ctx) {
     host.push_output(&format!("BPNLUAS: {n} area label(s) on {layer}."));
 }
 
+/// A side's ends to the millimetre, in a fixed order, with its bulge as seen
+/// in that order (an arc walked backwards has the opposite bulge).
+type SideKey = ((i64, i64), (i64, i64), i64);
+
+fn side_key(a: Pt, b: Pt, bulge: f64) -> SideKey {
+    let mm = |p: Pt| ((p.x * 1000.0).round() as i64, (p.y * 1000.0).round() as i64);
+    let (ka, kb) = (mm(a), mm(b));
+    if ka <= kb {
+        (ka, kb, (bulge * 1e6).round() as i64)
+    } else {
+        (kb, ka, (-bulge * 1e6).round() as i64)
+    }
+}
+
 fn dim(host: &mut dyn HostApi, ctx: &Ctx) {
-    let (parcels, _) = doc::parcels(host, &ctx.layers);
+    let parcels = ctx.annotation_parcels(host, "BPNDIM");
     if parcels.is_empty() {
         return no_parcels(host, ctx, "BPNDIM");
     }
     let layer = ctx.layer(LayerRole::SideLength);
     let h = ctx.h();
-    let ents: Vec<EntityType> = parcels
-        .iter()
-        .flat_map(|p| annotate::side_labels(&p.ring, h * 0.8, ctx.settings.decimals, ctx.settings.decimal_comma))
-        .map(|p| doc::text_mc(&layer, p.at, p.rotation, h, &p.text))
-        .collect();
+    // A side shared by two parcels is written once, by the first parcel.
+    let mut seen: HashSet<SideKey> = HashSet::new();
+    let mut shared = 0;
+    let mut ents: Vec<EntityType> = Vec::new();
+    for p in &parcels {
+        let labels = annotate::side_labels(&p.ring, h * 0.8, ctx.settings.decimals, ctx.settings.decimal_comma);
+        let sides = p.ring.segments().filter(|(a, b, _)| a.dist(*b) > 1e-9);
+        for ((a, b, bulge), label) in sides.zip(labels) {
+            if seen.insert(side_key(a, b, bulge)) {
+                ents.push(doc::text_mc(&layer, label.at, label.rotation, h, &label.text));
+            } else {
+                shared += 1;
+            }
+        }
+    }
     let n = add_annotations(host, ctx, LayerRole::SideLength, "BPNDIM", ents);
-    host.push_output(&format!("BPNDIM: {n} side length(s) on {layer}."));
+    if shared > 0 {
+        host.push_output(&format!(
+            "BPNDIM: {n} side length(s) on {layer}; {shared} side(s) shared by two parcels are written once."
+        ));
+    } else {
+        host.push_output(&format!("BPNDIM: {n} side length(s) on {layer}."));
+    }
 }
 
 fn notitik(host: &mut dyn HostApi, ctx: &Ctx) {
-    let (parcels, _) = doc::parcels(host, &ctx.layers);
+    let parcels = ctx.annotation_parcels(host, "BPNNOTITIK");
     if parcels.is_empty() {
         return no_parcels(host, ctx, "BPNNOTITIK");
     }
@@ -1378,7 +1632,7 @@ fn tabel(host: &mut dyn HostApi, ctx: &Ctx) {
         host.push_error("BPNTABEL: select one parcel polyline first.");
         return;
     }
-    let (parcels, _) = doc::parcels(host, &ctx.layers);
+    let parcels = ctx.annotation_parcels(host, "BPNTABEL");
     let Some(p) = parcels.into_iter().next() else {
         host.push_error("BPNTABEL: the selection holds no polyline.");
         return;
@@ -1392,6 +1646,53 @@ fn tabel(host: &mut dyn HostApi, ctx: &Ctx) {
         style: ctx.style(),
         ring: p.ring,
     }));
+}
+
+/// `BPNKKP [STATUS|NIB nib]`: the KKP Web connection point. The service is
+/// passed in so tests can use a fake one; the plugin uses [`crate::kkp::service`].
+pub fn kkp_cmd(host: &mut dyn HostApi, kkp: &dyn crate::kkp::KkpService, args: &str) {
+    use crate::kkp::{KkpError, KkpStatus};
+    let (sub, rest) = split_command(args);
+    let not_connected = |host: &mut dyn HostApi| {
+        host.push_info(
+            "BPNKKP: KKP Web is not connected in this build. The plugin makes no calls to BPN servers; \
+             a connection needs an official BPN API and your own authorised access.",
+        )
+    };
+    match sub.as_str() {
+        "" | "STATUS" => match kkp.status() {
+            KkpStatus::NotConfigured => not_connected(host),
+            KkpStatus::Connected { user } => host.push_info(&format!("BPNKKP: connected to {} as {user}.", kkp.name())),
+        },
+        "NIB" => {
+            let nib = rest.trim();
+            if nib.is_empty() || !nib.chars().all(|c| c.is_ascii_digit()) {
+                host.push_error("BPNKKP: give a NIB of digits, e.g. BPNKKP NIB 10050101000123");
+                return;
+            }
+            match kkp.find_parcel(nib) {
+                Ok(p) => {
+                    let area = p.ring.area();
+                    let reg = p
+                        .registered_area
+                        .map(|a| format!(", registered {a:.0} m²"))
+                        .unwrap_or_default();
+                    let right = p.right.map(|r| format!(", {r}")).unwrap_or_default();
+                    host.push_info(&format!(
+                        "BPNKKP: NIB {} in zone {}: {} corners, drawn area {area:.2} m²{reg}{right}.",
+                        p.nib,
+                        p.zone,
+                        p.ring.vertices.len()
+                    ));
+                }
+                Err(KkpError::NotConfigured) => not_connected(host),
+                Err(e) => host.push_error(&format!("BPNKKP: {e}")),
+            }
+        }
+        other => host.push_error(&format!(
+            "BPNKKP: unknown option {other}. Use BPNKKP STATUS or BPNKKP NIB <nib>."
+        )),
+    }
 }
 
 #[cfg(test)]
@@ -1425,6 +1726,22 @@ mod tests {
         assert!((parse_latlon("106°49'37.8\"E").unwrap() - (106.0 + 49.0 / 60.0 + 37.8 / 3600.0)).abs() < 1e-9);
         assert!((parse_latlon("106.5W").unwrap() + 106.5).abs() < 1e-12);
         assert!(parse_latlon("abc").is_none());
+        let close = |t: &str, v: f64| (parse_latlon(t).unwrap_or(f64::NAN) - v).abs() < 1e-9;
+        let dms = 6.0 + 10.0 / 60.0 + 31.4 / 3600.0;
+        assert!(close("6.175s", -6.175), "lowercase s is south");
+        assert!(close("6.175S", -6.175));
+        assert!(close("106.8e", 106.8));
+        assert!(close("106.8w", -106.8));
+        assert!(close("6.2n", 6.2));
+        assert!(close("6d10m31.4s", dms), "d/m/s seconds mark is not south");
+        assert!(close("6d10m31.4sS", -dms));
+        assert!(close("6d10m31.4S", dms), "uppercase D M S notation too");
+        assert!(close("6°10'31.4\"s", -dms));
+        assert!(close("6,175S", -6.175), "decimal comma");
+        assert!(parse_latlon("-6.1S").is_none(), "south twice");
+        assert!(parse_latlon("S").is_none());
+        assert!(parse_latlon("").is_none());
+        assert!(parse_latlon("6°").is_some());
     }
 
     #[test]
@@ -1442,7 +1759,8 @@ mod tests {
         };
         let (keep, closed) = clean_ring(&ring, 0.0005, 0.05);
         assert!(closed);
-        assert_eq!(keep, vec![0, 1, 3, 4]);
+        let idx: Vec<usize> = keep.iter().map(|k| k.0).collect();
+        assert_eq!(idx, vec![0, 1, 3, 4]);
         // Far from closing: stays open.
         let open = Ring {
             vertices: ring.vertices[..4].to_vec(),
@@ -1450,7 +1768,29 @@ mod tests {
         };
         let (keep, closed) = clean_ring(&open, 0.0005, 0.05);
         assert!(!closed);
-        assert_eq!(keep, vec![0, 1, 3]);
+        let idx: Vec<usize> = keep.iter().map(|k| k.0).collect();
+        assert_eq!(idx, vec![0, 1, 3]);
+    }
+
+    #[test]
+    fn convergence_prints_its_sign_in_front() {
+        assert_eq!(signed_dms(-0.035193008), "-0°02'06.7\"");
+        assert_eq!(signed_dms(0.035193008), "0°02'06.7\"");
+        assert_eq!(signed_dms(-0.000001), "0°00'00.0\"");
+    }
+
+    #[test]
+    fn world_file_names_follow_the_esri_rule() {
+        let n = |p: &str| world_file_names(Path::new(p));
+        assert_eq!(&n("a.tif")[..2], ["tfw", "TFW"]);
+        assert!(n("a.tiff").contains(&"tfw".to_string()));
+        assert!(n("a.tiff").contains(&"tiffw".to_string()));
+        assert!(n("a.jpeg").contains(&"jgw".to_string()));
+        assert_eq!(&n("a.gif")[..2], ["gfw", "GFW"]);
+        assert_eq!(&n("a.png")[..1], ["pgw"]);
+        assert_eq!(n("peta."), ["wld", "WLD"]);
+        assert_eq!(n("peta"), ["wld", "WLD"]);
+        assert!(n("foto.äbc").contains(&"äcw".to_string()));
     }
 
     #[test]

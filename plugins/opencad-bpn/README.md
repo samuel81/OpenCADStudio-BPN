@@ -12,8 +12,11 @@ GeoKKP code, menus, `.fas`/`.dll` files, or KKP Web services.
 
 Type `BPNHELP` for the list in the app. Commands work on the **selected**
 polylines, or on every polyline on the parcel layer (`BPN_BIDANG`) when
-nothing is selected. Arguments can follow the command; without them you are
-prompted.
+nothing is selected. When a selection limits a command it says so
+("working on the 4 selected parcel(s) only"); press Esc to clear it. This
+matters after `BPNCHECK`, which leaves the faulty parcels selected. Arguments
+can follow the command; without them you are prompted. Blocks and paper space
+are never changed.
 
 | Command | What it does |
 |---|---|
@@ -21,24 +24,25 @@ prompted.
 | `BPNZONE [zone\|LIST]` | Sets the drawing's TM-3 zone (46.2 … 54.1), stores it in the drawing and sets its geolocation (EPSG 23830–23845). |
 | `BPNSET [key value]` | Shows or changes settings: `TEXT_HEIGHT`, `DECIMALS`, `DECIMAL_COMMA`, `GAP_TOL`, `EPS`, `NIB_PREFIX`, `NIB_WIDTH`, `LABEL_LATLON`, `ZONE`. Settings are saved in the drawing. |
 | `BPNLAYERS [file.csv]` | Creates the BPN layers. A CSV (`examples/layers-template.csv`) renames them to your office standard. |
-| `BPNIMPORT [order] file` | Imports survey points from CSV/TXT: comma, semicolon, tab or space separated, decimal comma or point, optional header; orders `AUTO`, `PENZD`, `PNEZD`, `ENZ`, `NEZ`. Warns about lat/long or out-of-range coordinates. |
-| `BPNBASEMAP file` | Attaches a GeoTIFF (or JPG/PNG with a world file) on `BPN_PETA_DASAR`, georeferenced, after checking that its EPSG matches the drawing's zone. ECW/JP2/SID are converted with your own GDAL (see below). |
+| `BPNIMPORT [order] file` | Imports survey points from CSV/TXT: comma, semicolon, tab or space separated, decimal comma or point, optional header; orders `AUTO`, `PENZD`, `PNEZD`, `ENZ`, `NEZ`. The separator is read from the first lines of the file; in a comma-separated file decimals must be points, otherwise `12,50` and `12.50` both work. Warns about lat/long or out-of-range coordinates. |
+| `BPNBASEMAP file` | Attaches a picture on `BPN_PETA_DASAR`, placed by its own coordinates, without changing the current layer. Placement comes from the GeoTIFF tags (including PixelIsPoint) or from a world file (`.tfw`, `.jgw`, `.pgw`, `.wld` …, rotation included). It refuses, and attaches nothing, when the picture is in another TM-3 zone, in latitude/longitude, or has no georeference; it prints the `gdalwarp` command that fixes it. ECW/JP2/SID are converted with your own GDAL (see below). |
 | `BPNGEO lat lon [name]` | Places a point from latitude/longitude (decimal or DMS, `S`/`W` or minus for south/west) and reports grid scale and convergence. |
 | `BPNLABEL` | Click points to label X/Y (and lat/long with `BPNSET LABEL_LATLON ON`). |
 | `BPNREZONE zone` | With a selection: converts those entities **from** that zone into the drawing's zone (data from a neighbouring zone). With nothing selected: converts the whole drawing **to** that zone. |
 | `BPNPOLAR` | Plots points from a station and backsight (or azimuths): `angle distance [name]`. |
 | `BPNORTHO` | Plots points from a baseline: `chainage offset [name]`, offset positive to the right. |
 | `BPNTRI` | Plots points from two known points: `distA distB [L\|R] [name]`. |
-| `BPNCHECK` | Topology check: open boundaries, self-crossings, duplicate vertices and parcels, overlaps, gaps/slivers, parcels with no or several NIBs, NIBs outside any parcel, duplicate NIBs. Problems are circled on `BPN_ERROR` (not plotted) and the faulty parcels are selected. |
+| `BPNCHECK` | Topology check: open boundaries, self-crossings, duplicate vertices and parcels, very short sides, overlaps, gaps/slivers (counted by corner and by pair of parcels), parcels with no or several NIBs, NIBs outside any parcel, duplicate NIBs. Problems are circled on `BPN_ERROR` (not plotted) and the faulty parcels are selected. |
 | `BPNCLEAN` | Closes nearly closed parcels (gap ≤ `GAP_TOL`), removes duplicate vertices, duplicate parcels and empty texts. Overlaps and gaps are left for you to decide. |
 | `BPNCLEARERR` | Removes the `BPNCHECK` markers. |
 | `BPNCENTROID` | One centroid point inside each parcel (re-running replaces them). |
 | `BPNNIB [prefix [width]]` | Gives a NIB to each parcel that has none, continuing after the highest number in use, north to south then west to east; reports duplicates. |
 | `BPNAREA` | Lists area and perimeter per parcel, with totals in m² and ha. |
 | `BPNLUAS` | Writes `L = 200,00 m²` inside each parcel. |
-| `BPNDIM` | Writes side lengths along each boundary, outside the parcel and upright. |
-| `BPNNOTITIK` | Numbers corners clockwise from the northernmost corner and marks each corner once. |
+| `BPNDIM` | Writes side lengths (arc length for curved sides) along each boundary, upright. A side shared by two parcels is written once. |
+| `BPNNOTITIK` | Numbers corners clockwise from the northernmost corner, each number just inside its own parcel, and marks each corner once. |
 | `BPNTABEL` | Places the coordinate table (No, X, Y, side length) of the selected parcel. |
+| `BPNKKP [STATUS\|NIB nib]` | Connection point for KKP Web. Offline in this build: it says so and makes no network calls. The code behind it (`src/kkp.rs`) is the one place a real, authorised connection would go. |
 
 ### Quick start
 
@@ -91,6 +95,28 @@ cargo bench -p bpn_core    # topology check timing
 
 `crates/bpn_core` has no dependencies at all, so its tests build in seconds.
 
+### Testing inside the real app
+
+`tools/apptest/run.sh` runs the plugin inside a real OpenCADStudio with no
+window and checks every result with tools that share no code with the plugin
+(ezdxf, shapely, PROJ, GDAL):
+
+```sh
+pip install ezdxf shapely pyproj          # plus the GDAL command-line tools
+bash plugins/opencad-bpn/tools/apptest/run.sh path/to/OpenCADStudio /tmp/bpn-apptest
+```
+
+It builds and stages the plugin into a private plugins folder (your own is
+not touched), draws a test map with 14 parcels (a clean block, a repeated
+closing vertex, shared arcs, an overlap, a 3 cm gap, an underlined MTEXT NIB,
+a parcel with no NIB, a block and a paper-space polyline), makes test
+pictures with GDAL, runs six command scripts and prints `PASS` or `FAIL`.
+It checks that `BPNCHECK` finds exactly the planted problems; that areas,
+perimeters, side lengths, centroids and corner numbers match shapely; that
+survey points land exactly; that lat/long and `BPNREZONE` match PROJ to the
+millimetre; that every picture sits where GDAL puts it and wrong ones are
+refused; and that the coordinate label and table are right.
+
 ## ECW, JPEG 2000 and MrSID basemaps
 
 OpenCADStudio reads GeoTIFF but not ECW. The ECW decoder (Hexagon's ECW SDK)
@@ -134,7 +160,7 @@ without code where noted.
 - Surat Ukur / PBT sheet layouts and title blocks at 1:250 – 1:10,000.
 - BPN linetypes (`bpn.lin`), boundary-mark blocks and title blocks: these
   should come from your office's own files.
-- Any link to KKP Web or the BPN basemap services. That needs an official
-  API and your own authorised access; the plugin does not log in to or call
-  BPN servers.
+- Any working link to KKP Web or the BPN basemap services. `BPNKKP` is only
+  the connection point; a real link needs an official API and your own
+  authorised access. The plugin does not log in to or call BPN servers.
 - A GeoKKP-style menu; commands are on the BPN ribbon tab and the command line.

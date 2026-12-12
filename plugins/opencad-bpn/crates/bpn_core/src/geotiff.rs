@@ -27,6 +27,71 @@ pub struct GeoInfo {
     pub tiepoint: Option<[f64; 4]>,
     /// ModelTransformation present.
     pub has_transformation: bool,
+    /// ModelTransformation as `[a, b, c, d, e, f]`: X = a·i + b·j + c,
+    /// Y = d·i + e·j + f, for raster position (i, j).
+    pub transformation: Option<[f64; 6]>,
+    /// GTRasterTypeGeoKey says PixelIsPoint: the model coordinates name
+    /// pixel centres, not pixel corners.
+    pub pixel_is_point: bool,
+}
+
+/// Where an image's pixel corners fall in the drawing: X = a·col + b·row + c,
+/// Y = d·col + e·row + f, with (col, row) = (0, 0) the outer corner of the
+/// top-left pixel.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct Affine {
+    pub a: f64,
+    pub b: f64,
+    pub c: f64,
+    pub d: f64,
+    pub e: f64,
+    pub f: f64,
+}
+
+impl Affine {
+    /// From a world file `[a, d, b, e, c, f]`, whose c and f name the centre
+    /// of the top-left pixel.
+    pub fn from_world_file(w: [f64; 6]) -> Affine {
+        let [a, d, b, e, c, f] = w;
+        Affine {
+            a,
+            b,
+            c: c - (a + b) / 2.0,
+            d,
+            e,
+            f: f - (d + e) / 2.0,
+        }
+    }
+
+    /// The model position of raster position (col, row).
+    pub fn at(&self, col: f64, row: f64) -> (f64, f64) {
+        (
+            self.a * col + self.b * row + self.c,
+            self.d * col + self.e * row + self.f,
+        )
+    }
+
+    /// Placement for a drawing image entity `rows` pixels high: its
+    /// bottom-left corner, and the u and v vectors of one pixel (u along a
+    /// row, v up a column).
+    pub fn placement(&self, rows: f64) -> ((f64, f64), (f64, f64), (f64, f64)) {
+        (self.at(0.0, rows), (self.a, self.d), (-self.b, -self.e))
+    }
+
+    /// Ground size of one pixel along a row and down a column.
+    pub fn pixel_size(&self) -> (f64, f64) {
+        (self.a.hypot(self.d), self.b.hypot(self.e))
+    }
+
+    /// True when the pixels have area and the image is not mirrored the
+    /// way no north-up raster is.
+    pub fn is_usable(&self) -> bool {
+        let det = self.a * self.e - self.b * self.d;
+        [self.a, self.b, self.c, self.d, self.e, self.f]
+            .iter()
+            .all(|v| v.is_finite())
+            && det < 0.0
+    }
 }
 
 impl GeoInfo {
@@ -36,6 +101,36 @@ impl GeoInfo {
         let [i, j, x, y] = self.tiepoint?;
         let (sx, sy) = self.pixel_scale?;
         Some((x - i * sx, y + j * sy))
+    }
+
+    /// Where the pixels go, from the GeoTIFF tags alone.
+    pub fn affine(&self) -> Option<Affine> {
+        let mut t = if let Some([a, b, c, d, e, f]) = self.transformation {
+            Affine { a, b, c, d, e, f }
+        } else {
+            let [i, j, x, y] = self.tiepoint?;
+            let (sx, sy) = self.pixel_scale?;
+            Affine {
+                a: sx,
+                b: 0.0,
+                c: x - i * sx,
+                d: 0.0,
+                e: -sy,
+                f: y + j * sy,
+            }
+        };
+        if self.pixel_is_point {
+            // The coordinates are of pixel centres: the corner is half a
+            // pixel up and left, as GDAL reads it.
+            t.c -= (t.a + t.b) / 2.0;
+            t.f -= (t.d + t.e) / 2.0;
+        }
+        Some(t)
+    }
+
+    /// Latitude/longitude only, with no projection.
+    pub fn is_geographic(&self) -> bool {
+        self.projected_epsg.is_none() && self.geographic_epsg.is_some()
     }
 
     /// The image's EPSG code, projected preferred.
@@ -50,6 +145,8 @@ const TAG_PIXEL_SCALE: u16 = 33550;
 const TAG_TIEPOINT: u16 = 33922;
 const TAG_TRANSFORMATION: u16 = 34264;
 const TAG_GEOKEYS: u16 = 34735;
+const KEY_RASTER_TYPE: u16 = 1025;
+const RASTER_PIXEL_IS_POINT: u16 = 2;
 const KEY_GEOGRAPHIC: u16 = 2048;
 const KEY_PROJECTED: u16 = 3072;
 
@@ -200,7 +297,13 @@ pub fn read<R: Read + Seek>(mut r: R) -> Result<GeoInfo, String> {
                     info.tiepoint = Some([d[0], d[1], d[3], d[4]]);
                 }
             }
-            TAG_TRANSFORMATION => info.has_transformation = doubles().len() >= 16,
+            TAG_TRANSFORMATION => {
+                let m = doubles();
+                info.has_transformation = m.len() >= 16;
+                if m.len() >= 16 {
+                    info.transformation = Some([m[0], m[1], m[3], m[4], m[5], m[7]]);
+                }
+            }
             TAG_GEOKEYS if typ == 3 => geokeys = Some(ints().into_iter().map(|v| v as u16).collect()),
             _ => {}
         }
@@ -216,6 +319,7 @@ pub fn read<R: Read + Seek>(mut r: R) -> Result<GeoInfo, String> {
             match id {
                 KEY_PROJECTED if value != 32767 => info.projected_epsg = Some(value),
                 KEY_GEOGRAPHIC if value != 32767 => info.geographic_epsg = Some(value),
+                KEY_RASTER_TYPE => info.pixel_is_point = value == RASTER_PIXEL_IS_POINT,
                 _ => {}
             }
         }
@@ -265,6 +369,10 @@ mod tests {
 
     /// A minimal little-endian GeoTIFF directory (no pixels needed).
     fn tiny_geotiff(epsg: u16) -> Vec<u8> {
+        tiny_geotiff_typed(epsg, 1)
+    }
+
+    fn tiny_geotiff_typed(epsg: u16, raster_type: u16) -> Vec<u8> {
         let mut out = Vec::new();
         out.extend_from_slice(b"II");
         out.extend_from_slice(&42u16.to_le_bytes());
@@ -277,7 +385,7 @@ mod tests {
             .iter()
             .flat_map(|v| v.to_le_bytes())
             .collect();
-        let keys: Vec<u8> = [1u16, 1, 0, 2, 1024, 0, 1, 1, 3072, 0, 1, epsg]
+        let keys: Vec<u8> = [1u16, 1, 0, 3, 1024, 0, 1, 1, 1025, 0, 1, raster_type, 3072, 0, 1, epsg]
             .iter()
             .flat_map(|v| v.to_le_bytes())
             .collect();
@@ -295,7 +403,7 @@ mod tests {
         entry(&mut out, 257, 3, 1, 3000);
         entry(&mut out, 33550, 12, 3, off_scale);
         entry(&mut out, 33922, 12, 6, off_tie);
-        entry(&mut out, 34735, 3, 12, off_keys);
+        entry(&mut out, 34735, 3, 16, off_keys);
         out.extend_from_slice(&0u32.to_le_bytes());
         out.extend(scale);
         out.extend(tie);
@@ -316,6 +424,48 @@ mod tests {
         assert_eq!(compare(Some(23833), z), CrsMatch::OtherTm3Zone("48.1".into()));
         assert_eq!(compare(Some(32748), z), CrsMatch::Other(32748));
         assert_eq!(compare(None, z), CrsMatch::Unknown);
+    }
+
+    #[test]
+    fn placement_follows_gdal() {
+        // PixelIsArea: the tiepoint is the outer corner.
+        let info = read(Cursor::new(tiny_geotiff(23834))).unwrap();
+        assert!(!info.pixel_is_point);
+        let t = info.affine().unwrap();
+        assert!(t.is_usable());
+        let ((x0, y0), u, v) = t.placement(3000.0);
+        assert_eq!((x0, y0), (236000.0, 818000.0 - 750.0));
+        assert_eq!((u, v), ((0.25, 0.0), (0.0, 0.25)));
+        // PixelIsPoint: the tiepoint is a pixel centre, so the corner is half
+        // a pixel up and left.
+        let info = read(Cursor::new(tiny_geotiff_typed(23834, 2))).unwrap();
+        assert!(info.pixel_is_point);
+        assert_eq!(
+            info.affine().unwrap().at(0.0, 0.0),
+            (236000.0 - 0.125, 818000.0 + 0.125)
+        );
+        // A world file names the centre of the top-left pixel.
+        let w = Affine::from_world_file(parse_world_file("0.5 0 0 -0.5 100.25 199.75").unwrap());
+        assert_eq!(w.at(0.0, 0.0), (100.0, 200.0));
+        // A rotated world file: 30° turn, 2 m pixels.
+        let (s, c) = (30f64.to_radians().sin(), 30f64.to_radians().cos());
+        let r = Affine::from_world_file([2.0 * c, 2.0 * s, 2.0 * s, -2.0 * c, 1000.0, 2000.0]);
+        assert!(r.is_usable());
+        let (ll, u, v) = r.placement(10.0);
+        let (px, py) = r.at(0.0, 10.0);
+        assert_eq!(ll, (px, py));
+        assert!((u.0 * v.0 + u.1 * v.1).abs() < 1e-12, "u and v stay square");
+        assert!((r.pixel_size().0 - 2.0).abs() < 1e-12 && (r.pixel_size().1 - 2.0).abs() < 1e-12);
+        // Rows that run up the page (no north-up raster does that) are refused.
+        assert!(!Affine {
+            a: 1.0,
+            b: 0.0,
+            c: 0.0,
+            d: 0.0,
+            e: 1.0,
+            f: 0.0
+        }
+        .is_usable());
     }
 
     #[test]

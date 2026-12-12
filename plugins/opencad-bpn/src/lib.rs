@@ -13,6 +13,7 @@
 pub mod commands;
 pub mod doc;
 pub mod interactive;
+pub mod kkp;
 pub mod settings;
 
 use ocs_plugin_api::export_plugin;
@@ -97,6 +98,7 @@ impl CadModule for BpnModule {
                         small("BPNGEO", "Lat/Long", "G"),
                         small("BPNLABEL", "Label XY", "X"),
                         small("BPNREZONE", "Re-zone", "R"),
+                        small("BPNKKP", "KKP Web", "W"),
                     ],
                 },
                 RibbonGroup {
