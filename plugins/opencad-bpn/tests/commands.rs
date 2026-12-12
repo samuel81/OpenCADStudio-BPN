@@ -30,6 +30,12 @@ struct TestHost {
     pictures: HashMap<String, (f64, f64)>,
     geo: Option<GeoLocation>,
     interactive: Option<Box<dyn InteractiveCommand>>,
+    /// Undo groups and the zone writes, in the order they happen.
+    undo_log: Vec<String>,
+    /// A layer whose new entities the host refuses, as a locked one.
+    refuse_layer: Option<String>,
+    /// The linetypes the drawing has; `None` takes any.
+    known_linetypes: Option<Vec<String>>,
 }
 
 impl TestHost {
@@ -78,6 +84,13 @@ impl HostApi for TestHost {
         &mut self.doc
     }
     fn add_entity(&mut self, mut entity: EntityType) -> Handle {
+        if self
+            .refuse_layer
+            .as_ref()
+            .is_some_and(|l| entity.common().layer.eq_ignore_ascii_case(l))
+        {
+            return Handle::NULL;
+        }
         if let EntityType::RasterImage(r) = &mut entity {
             // As the host does: read the picture's size and make its definition.
             let Some(&(w, h)) = self.pictures.get(&r.file_path) else {
@@ -107,6 +120,12 @@ impl HostApi for TestHost {
             .is_some_and(|e| e.common_mut().extended_data.remove_record(app_name).is_some())
     }
     fn push_undo(&mut self, _label: &str) {}
+    fn begin_undo_group(&mut self, label: &str) {
+        self.undo_log.push(format!("begin {label}"));
+    }
+    fn end_undo_group(&mut self) {
+        self.undo_log.push("end".into());
+    }
     fn set_dirty(&mut self) {}
     fn push_info(&mut self, msg: &str) {
         self.out.push(msg.to_string());
@@ -150,6 +169,11 @@ impl HostApi for TestHost {
         if self.layers.contains(&config.name) {
             return None;
         }
+        if let (Some(known), Some(lt)) = (&self.known_linetypes, &config.linetype) {
+            if !known.iter().any(|k| k.eq_ignore_ascii_case(lt)) {
+                return None; // as the host: a layer may not point at no linetype
+            }
+        }
         self.layers.push(config.name);
         Some(Handle::from(1u64))
     }
@@ -179,6 +203,7 @@ impl HostApi for TestHost {
         Ok(value)
     }
     fn set_geo_location(&mut self, location: &GeoLocation) -> Result<Handle, String> {
+        self.undo_log.push("geolocation".into());
         self.geo = Some(location.clone());
         Ok(Handle::from(2u64))
     }
@@ -187,6 +212,7 @@ impl HostApi for TestHost {
         if self.xrecords.contains_key(&key) {
             return Err("exists".into());
         }
+        self.undo_log.push("xrecord".into());
         self.xrecords.insert(key, entries);
         Ok(Handle::from(3u64))
     }
@@ -200,6 +226,7 @@ impl HostApi for TestHost {
         let key = format!("{}/{}", path.join("/"), name);
         match self.xrecords.get_mut(&key) {
             Some(slot) => {
+                self.undo_log.push("xrecord".into());
                 *slot = entries;
                 Ok(Handle::from(3u64))
             }
@@ -524,15 +551,14 @@ fn basemap_checks_zone_and_attaches() {
     );
 
     // ECW without GDAL on PATH: explains the options, attaches nothing.
+    // (Given no converter directly: changing PATH here would race the other
+    // tests, which run at the same time.)
     let ecw = dir.join("citra.ecw");
     std::fs::write(&ecw, b"ecw").unwrap();
-    let path = std::env::var_os("PATH");
-    std::env::set_var("PATH", "");
     h.commands.clear();
-    h.run(&format!("BPNBASEMAP {}", ecw.display()));
-    if let Some(p) = path {
-        std::env::set_var("PATH", p);
-    }
+    h.out.clear();
+    h.errors.clear();
+    assert_eq!(opencad_bpn::commands::convert_image(&mut h, None, &ecw), None);
     assert!(h.said("gdal_translate"), "{:?}", h.errors);
     assert!(h.commands.is_empty());
     std::fs::remove_dir_all(&dir).ok();
@@ -1024,4 +1050,331 @@ fn keys_fill_only_free_keys_and_missing_aliases_and_come_out_again() {
     h.run("BPNKEYS NONSENSE");
     assert!(!h.errors.is_empty());
     std::fs::remove_dir_all(&dir).ok();
+}
+
+// ── Review fixes: basemaps, CSV, layers, model space ────────────────────
+
+fn gdal_tool(name: &str) -> Option<std::path::PathBuf> {
+    let path = std::env::var_os("PATH")?;
+    std::env::split_paths(&path)
+        .filter(|d| !d.as_os_str().is_empty())
+        .map(|d| d.join(name))
+        .find(|p| p.is_file())
+}
+
+/// A small GeoTIFF made by GDAL, in `srs`, with its top-left corner at (x, y).
+fn gdal_tiff(path: &std::path::Path, srs: &str, x: f64, y: f64, size: u32) -> bool {
+    let Some(create) = gdal_tool("gdal_create") else {
+        return false;
+    };
+    std::process::Command::new(create)
+        .args([
+            "-q",
+            "-of",
+            "GTiff",
+            "-outsize",
+            &size.to_string(),
+            &size.to_string(),
+            "-bands",
+            "1",
+        ])
+        .args(["-a_srs", srs, "-a_ullr"])
+        .args([x, y, x + size as f64, y - size as f64].map(|v| v.to_string()))
+        .arg(path)
+        .status()
+        .is_ok_and(|s| s.success())
+}
+
+fn origin_of(path: &std::path::Path) -> (f64, f64) {
+    let info = bpn_core::geotiff::read(std::io::BufReader::new(std::fs::File::open(path).unwrap())).unwrap();
+    info.affine().unwrap().at(0.0, 0.0)
+}
+
+fn images(h: &TestHost) -> Vec<ocs_plugin_api::host::acadrust::entities::RasterImage> {
+    h.doc
+        .entities()
+        .filter_map(|e| match e {
+            EntityType::RasterImage(r) => Some(r.clone()),
+            _ => None,
+        })
+        .collect()
+}
+
+/// A GeoTIFF in a Transverse Mercator of its own (no EPSG code) carries the
+/// WGS84 geographic code it is based on; that does not make it lat/long.
+#[test]
+fn basemap_in_a_projection_of_its_own_is_attached() {
+    let dir = temp_dir("ownproj");
+    let tif = dir.join("custom.tif");
+    let srs = "+proj=tmerc +lat_0=0 +lon_0=106.5 +k=0.9999 +x_0=200000 +y_0=1500000 +datum=WGS84 +units=m";
+    if !gdal_tiff(&tif, srs, 236000.0, 818000.0, 10) {
+        eprintln!("gdal_create not found; skipped");
+        return;
+    }
+    let real = std::fs::canonicalize(&tif).unwrap().to_string_lossy().into_owned();
+    for zone in [false, true] {
+        let mut h = TestHost::default();
+        h.pictures.insert(real.clone(), (10.0, 10.0));
+        if zone {
+            h.run("BPNZONE 48.2");
+        }
+        h.run(&format!("BPNBASEMAP {}", tif.display()));
+        assert!(h.errors.is_empty(), "zone {zone}: {:?} {:?}", h.errors, h.out);
+        assert!(!h.said("latitude/longitude"), "{:?}", h.out);
+        assert_eq!(images(&h).len(), 1, "{:?}", h.out);
+        if zone {
+            assert!(h.said("projection of its own"), "{:?}", h.out);
+        }
+    }
+    std::fs::remove_dir_all(&dir).ok();
+}
+
+/// ECW/JP2/SID conversions: each source has its own GeoTIFF, an earlier one
+/// is reused only for the very same file, and a failed rename keeps the
+/// finished conversion.
+#[test]
+fn conversions_keep_apart_and_notice_a_changed_source() {
+    let Some(gdal) = gdal_tool("gdal_translate") else {
+        eprintln!("gdal_translate not found; skipped");
+        return;
+    };
+    let dir = temp_dir("convert");
+    let srs = "EPSG:23834";
+    // GDAL opens a file by its content, so GeoTIFFs stand in for JP2 here.
+    let (jp2, j2k) = (dir.join("peta.jp2"), dir.join("peta.j2k"));
+    if !gdal_tiff(&jp2, srs, 236000.0, 818000.0, 10) || !gdal_tiff(&j2k, srs, 300000.0, 900000.0, 10) {
+        eprintln!("gdal_create not found; skipped");
+        return;
+    }
+    let mut h = TestHost::default();
+    h.run("BPNZONE 48.2");
+    // Through the command, with gdal_translate found on PATH.
+    let out_jp2 = opencad_bpn::commands::converted_name(&jp2);
+    h.run(&format!("BPNBASEMAP {}", jp2.display()));
+    assert!(out_jp2.is_file(), "{:?} {:?}", h.out, h.errors);
+    assert!(h.said("cannot be stopped"), "{:?}", h.out);
+    assert_eq!(origin_of(&out_jp2), (236000.0, 818000.0));
+
+    let out_j2k = opencad_bpn::commands::convert_image(&mut h, Some(&gdal), &j2k).unwrap();
+    assert_ne!(out_j2k, out_jp2);
+    assert_eq!(origin_of(&out_j2k), (300000.0, 900000.0), "{:?}", h.out);
+
+    // The same file again: reused.
+    h.out.clear();
+    assert_eq!(
+        opencad_bpn::commands::convert_image(&mut h, Some(&gdal), &jp2),
+        Some(out_jp2.clone())
+    );
+    assert!(h.said("converted earlier"), "{:?}", h.out);
+
+    // A new copy of the source with an older modification time (as a
+    // Windows copy keeps it): converted again.
+    let t_old = std::fs::metadata(&jp2).unwrap().modified().unwrap() - std::time::Duration::from_secs(3600);
+    assert!(gdal_tiff(&jp2, srs, 240000.0, 820000.0, 12));
+    std::fs::File::options()
+        .write(true)
+        .open(&jp2)
+        .unwrap()
+        .set_modified(t_old)
+        .unwrap();
+    h.out.clear();
+    assert_eq!(
+        opencad_bpn::commands::convert_image(&mut h, Some(&gdal), &jp2),
+        Some(out_jp2.clone())
+    );
+    assert!(!h.said("converted earlier"), "{:?}", h.out);
+    assert_eq!(origin_of(&out_jp2), (240000.0, 820000.0));
+
+    // The old GeoTIFF cannot be replaced (here a folder of that name; on
+    // Windows, a file in use): the new one is kept and named.
+    let sid = dir.join("peta.sid");
+    std::fs::copy(&j2k, &sid).unwrap();
+    std::fs::create_dir_all(opencad_bpn::commands::converted_name(&sid)).unwrap();
+    h.out.clear();
+    h.errors.clear();
+    assert_eq!(opencad_bpn::commands::convert_image(&mut h, Some(&gdal), &sid), None);
+    assert!(
+        h.errors.iter().any(|e| e.contains("conversion worked")),
+        "{:?}",
+        h.errors
+    );
+    assert!(
+        !h.errors.iter().any(|e| e.contains("gdal_translate failed")),
+        "{:?}",
+        h.errors
+    );
+    let kept: Vec<_> = std::fs::read_dir(&dir)
+        .unwrap()
+        .filter_map(|e| e.ok())
+        .map(|e| e.file_name().to_string_lossy().into_owned())
+        .filter(|n| n.starts_with("peta_sid_bpn.") && n.ends_with(".part.tif"))
+        .collect();
+    assert_eq!(kept.len(), 1, "{kept:?}");
+    assert!(h.said(&kept[0]), "{:?}", h.out);
+    std::fs::remove_dir_all(&dir).ok();
+}
+
+/// A source named like an option ("-q.jp2", typed relative to the working
+/// folder) is still read as a file.
+#[test]
+fn conversion_source_that_looks_like_an_option() {
+    let Some(gdal) = gdal_tool("gdal_translate") else {
+        return;
+    };
+    struct Gone(Vec<std::path::PathBuf>);
+    impl Drop for Gone {
+        fn drop(&mut self) {
+            for p in &self.0 {
+                std::fs::remove_file(p).ok();
+            }
+        }
+    }
+    let name = format!("-q{}.jp2", std::process::id());
+    let src = std::path::PathBuf::from(&name);
+    let out = opencad_bpn::commands::converted_name(&std::env::current_dir().unwrap().join(&name));
+    let mut stamp = out.clone().into_os_string();
+    stamp.push(".src");
+    let _gone = Gone(vec![src.clone(), out.clone(), stamp.into()]);
+    if !gdal_tiff(
+        &std::env::current_dir().unwrap().join(&name),
+        "EPSG:23834",
+        236000.0,
+        818000.0,
+        4,
+    ) {
+        return;
+    }
+    let mut h = TestHost::default();
+    let got = opencad_bpn::commands::convert_image(&mut h, Some(&gdal), &src);
+    assert_eq!(got.as_deref(), Some(out.as_path()), "{:?} {:?}", h.out, h.errors);
+    assert_eq!(origin_of(&out), (236000.0, 818000.0));
+}
+
+/// Nothing in a layout or inside a block is a parcel or a marker, even when
+/// it is the only thing on the layer.
+#[test]
+fn paper_space_is_left_alone() {
+    let mut h = TestHost::default();
+    let mut p = LwPolyline::from_points(
+        [(0.0, 0.0), (10.0, 0.0), (10.0, 10.0), (0.0, 10.0), (0.0, 0.0001)]
+            .iter()
+            .map(|(x, y)| Vector2::new(*x, *y))
+            .collect(),
+    );
+    p.common.layer = "BPN_BIDANG".into();
+    let ps = h.doc.add_paper_space_entity(EntityType::LwPolyline(p)).unwrap();
+    let mut mark = Text::with_value("X", Vector3::new(1.0, 1.0, 0.0)).with_height(1.0);
+    mark.common.layer = "BPN_ERROR".into();
+    let ps_mark = h.doc.add_paper_space_entity(EntityType::Text(mark)).unwrap();
+    h.run("BPNCLEAN");
+    match h.doc.get_entity(ps) {
+        Some(EntityType::LwPolyline(p)) => assert!(!p.is_closed, "the layout's polyline was changed"),
+        other => panic!("{other:?}"),
+    }
+    h.run("BPNCLEARERR");
+    assert!(h.said("removed 0"), "{:?}", h.out);
+    assert!(h.doc.get_entity(ps_mark).is_some());
+    // With parcels in model space too, BPNCHECK replaces only model-space markers.
+    two_parcels(&mut h);
+    h.run("BPNCHECK");
+    assert!(h.doc.get_entity(ps_mark).is_some());
+}
+
+/// A layer file that gives the parcels' layer to the error markers would
+/// let BPNCLEARERR delete the parcels: it is refused and nothing changes.
+#[test]
+fn layer_file_that_shares_a_layer_is_refused() {
+    let dir = temp_dir("sharedlayer");
+    let lay = dir.join("layers.csv");
+    std::fs::write(&lay, "role,name\nerror,BPN_BIDANG\n").unwrap();
+    let mut h = TestHost::default();
+    let (a, b) = two_parcels(&mut h);
+    h.run(&format!("BPNLAYERS {}", lay.display()));
+    assert!(
+        h.errors
+            .iter()
+            .any(|e| e.contains("each role needs a layer of its own")),
+        "{:?}",
+        h.errors
+    );
+    h.run("BPNCLEARERR");
+    assert!(h.doc.get_entity(a).is_some() && h.doc.get_entity(b).is_some());
+    assert!(h.said("removed 0"), "{:?}", h.out);
+    std::fs::remove_dir_all(&dir).ok();
+}
+
+/// A layer whose linetype the drawing lacks is made with Continuous and
+/// named.
+#[test]
+fn layer_with_a_missing_linetype_is_made_and_named() {
+    let dir = temp_dir("linetype");
+    let lay = dir.join("layers.csv");
+    std::fs::write(&lay, "role,name,color,linetype\nparcel,PERSIL,3,BATAS_PERSIL\n").unwrap();
+    let mut h = TestHost {
+        known_linetypes: Some(vec!["Continuous".into()]),
+        ..Default::default()
+    };
+    h.run(&format!("BPNLAYERS {}", lay.display()));
+    assert!(h.layers.contains(&"PERSIL".to_string()), "{:?}", h.layers);
+    assert!(
+        h.said("Layer PERSIL was made with linetype Continuous") && h.said("BATAS_PERSIL"),
+        "{:?}",
+        h.out
+    );
+    std::fs::remove_dir_all(&dir).ok();
+}
+
+/// Points the drawing refuses are counted, and latitude-first files named.
+#[test]
+fn import_counts_refused_points_and_spots_latitude_first() {
+    let dir = temp_dir("import");
+    let file = dir.join("titik.csv");
+    std::fs::write(&file, "P,E,N\nA,236000,817000\nB,236010,817000\n").unwrap();
+    let mut h = TestHost {
+        refuse_layer: Some("BPN_TITIK_UKUR".into()),
+        ..Default::default()
+    };
+    h.run(&format!("BPNIMPORT {}", file.display()));
+    assert!(h.errors.iter().any(|e| e.contains("2 of the 4")), "{:?}", h.errors);
+    let geo = dir.join("latlon.csv");
+    std::fs::write(&geo, "P1,-6.175,106.827\nP2,-6.176,106.828\n").unwrap();
+    let mut h = TestHost::default();
+    h.run(&format!("BPNIMPORT PENZD {}", geo.display()));
+    assert!(h.errors.iter().any(|e| e.contains("latitude first")), "{:?}", h.errors);
+    std::fs::remove_dir_all(&dir).ok();
+}
+
+/// One U undoes a whole-drawing BPNREZONE, its stored zone included; with no
+/// zone typed it asks for one.
+#[test]
+fn rezone_and_zone_are_one_undo_step() {
+    let mut h = TestHost::default();
+    h.run("BPNZONE 48.2");
+    let begin = h
+        .undo_log
+        .iter()
+        .position(|l| l == "begin BPNZONE")
+        .expect("BPNZONE undo group");
+    let end = h.undo_log.iter().rposition(|l| l == "end").unwrap();
+    for w in ["xrecord", "geolocation"] {
+        let at = h.undo_log.iter().rposition(|l| l == w).unwrap();
+        assert!(begin < at && at < end, "{w}: {:?}", h.undo_log);
+    }
+    two_parcels(&mut h);
+    h.undo_log.clear();
+    h.run("BPNREZONE 49.1");
+    assert!(h.said("converted the whole drawing"), "{:?} {:?}", h.out, h.errors);
+    assert_eq!(h.undo_log.first().map(String::as_str), Some("begin BPNREZONE"));
+    assert_eq!(h.undo_log.last().map(String::as_str), Some("end"));
+    assert_eq!(
+        h.undo_log.iter().filter(|l| l.starts_with("begin")).count(),
+        1,
+        "{:?}",
+        h.undo_log
+    );
+    assert!(h.undo_log.iter().any(|l| l == "xrecord") && h.undo_log.iter().any(|l| l == "geolocation"));
+    h.interactive = None;
+    h.run("BPNREZONE");
+    assert!(h.errors.is_empty(), "{:?}", h.errors);
+    assert!(h.interactive.is_some(), "BPNREZONE with no zone prompts for one");
 }

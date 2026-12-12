@@ -153,15 +153,41 @@ impl LayerStandard {
     }
 
     /// Override roles from CSV text. Returns the warnings for lines it
-    /// skipped.
+    /// skipped. A file that would put two roles on one layer changes
+    /// nothing, and its reason is the only warning (see [`try_apply_csv`]).
+    ///
+    /// [`try_apply_csv`]: LayerStandard::try_apply_csv
     pub fn apply_csv(&mut self, text: &str) -> Vec<String> {
+        match self.try_apply_csv(text) {
+            Ok(w) => w,
+            Err(e) => vec![e],
+        }
+    }
+
+    /// Override roles from CSV text, or refuse the whole file.
+    ///
+    /// Every role needs a layer of its own, because the commands replace
+    /// what is on some of them: BPNCHECK and BPNCLEARERR delete everything
+    /// on the error layer, BPNCENTROID replaces the points on the centroid
+    /// layer. Two roles on one layer would let one command delete another's
+    /// work, so such a file is refused as a whole and nothing changes. The
+    /// error layer may not be `0` or `Defpoints` either.
+    ///
+    /// The separator is `,` or `;`, whichever comes first on the line, so a
+    /// description may hold the other one.
+    pub fn try_apply_csv(&mut self, text: &str) -> Result<Vec<String>, String> {
+        let mut next = self.clone();
         let mut warnings = Vec::new();
         for (i, raw) in text.lines().enumerate() {
             let line = raw.trim().trim_start_matches('\u{feff}');
             if line.is_empty() || line.starts_with('#') {
                 continue;
             }
-            let delim = if line.contains(';') { ';' } else { ',' };
+            let delim = match (line.find(','), line.find(';')) {
+                (Some(c), Some(s)) if s < c => ';',
+                (None, Some(_)) => ';',
+                _ => ',',
+            };
             let f: Vec<&str> = line.split(delim).map(|s| s.trim()).collect();
             // A header row (after any comments) names the columns.
             if f.first().is_some_and(|s| s.eq_ignore_ascii_case("role")) {
@@ -175,7 +201,7 @@ impl LayerStandard {
                 warnings.push(format!("line {}: missing or invalid layer name", i + 1));
                 continue;
             };
-            let slot = self
+            let slot = next
                 .layers
                 .iter_mut()
                 .find(|l| l.role == role)
@@ -187,12 +213,38 @@ impl LayerStandard {
             if let Some(lt) = f.get(3).filter(|s| !s.is_empty()) {
                 slot.linetype = lt.to_string();
             }
-            if let Some(d) = f.get(4) {
-                slot.description = f[4..].join(", ").trim().to_string();
-                let _ = d;
+            if f.len() > 4 {
+                slot.description = f[4..].join(&format!("{delim} ")).trim().to_string();
             }
         }
-        warnings
+        next.check()?;
+        *self = next;
+        Ok(warnings)
+    }
+
+    /// Every role on a layer of its own, and the error layer not `0` or
+    /// `Defpoints`.
+    pub fn check(&self) -> Result<(), String> {
+        let err = self.name(LayerRole::Error);
+        if err == "0" || err.eq_ignore_ascii_case("defpoints") {
+            return Err(format!(
+                "the error layer cannot be {err}: BPNCHECK and BPNCLEARERR delete everything on the error layer. Nothing was changed."
+            ));
+        }
+        for (i, a) in self.layers.iter().enumerate() {
+            if let Some(b) = self.layers[i + 1..]
+                .iter()
+                .find(|b| b.name.eq_ignore_ascii_case(&a.name))
+            {
+                return Err(format!(
+                    "layer {} is given to both {} and {}; each role needs a layer of its own. Nothing was changed.",
+                    a.name,
+                    a.role.key(),
+                    b.role.key()
+                ));
+            }
+        }
+        Ok(())
     }
 }
 
@@ -227,5 +279,44 @@ mod tests {
         assert_eq!(s.get(LayerRole::Parcel).description, "Batas, persil");
         assert_eq!(s.name(LayerRole::Nib), "NIB_TEXT");
         assert_eq!(s.name(LayerRole::Area), "BPN_LUAS");
+    }
+
+    /// Two roles on one layer would let BPNCHECK delete the parcels: such a
+    /// file changes nothing.
+    #[test]
+    fn shared_layers_are_refused_whole() {
+        let mut s = LayerStandard::default();
+        let before = s.clone();
+        let e = s.try_apply_csv("role,name\nnib,TEKS\nerror,BPN_BIDANG\n").unwrap_err();
+        assert!(
+            e.contains("BPN_BIDANG") && e.contains("error") && e.contains("parcel"),
+            "{e}"
+        );
+        assert_eq!(s, before);
+        assert!(s.try_apply_csv("error,0\n").unwrap_err().contains("cannot be 0"));
+        assert!(s.try_apply_csv("error;DEFPOINTS\n").is_err());
+        assert!(s.try_apply_csv("area,TEKS\nside_length,teks\n").is_err());
+        assert_eq!(s, before);
+        // apply_csv (used for saved settings) leaves the standard as it was.
+        assert_eq!(s.apply_csv("centroid,BPN_TITIK_UKUR\n").len(), 1);
+        assert_eq!(s, before);
+        // Swapping two names is fine: the check is on the result.
+        s.try_apply_csv("parcel,BPN_NIB\nnib,BPN_BIDANG\n").unwrap();
+        assert_eq!(s.name(LayerRole::Parcel), "BPN_NIB");
+        assert_eq!(s.name(LayerRole::Nib), "BPN_BIDANG");
+    }
+
+    /// The first separator on a line is the separator, so the description
+    /// may hold the other one.
+    #[test]
+    fn separator_is_the_first_one_on_the_line() {
+        let mut s = LayerStandard::default();
+        let w = s
+            .try_apply_csv("parcel,BATAS,7,Continuous,Batas; persil\nnib;NIB_T;3;Continuous;Nomor, bidang\n")
+            .unwrap();
+        assert!(w.is_empty(), "{w:?}");
+        assert_eq!(s.get(LayerRole::Parcel).description, "Batas; persil");
+        assert_eq!(s.name(LayerRole::Nib), "NIB_T");
+        assert_eq!(s.get(LayerRole::Nib).description, "Nomor, bidang");
     }
 }
