@@ -62,16 +62,89 @@ fn decimal_comma_for(delim: Option<char>) -> bool {
     delim != Some(',')
 }
 
-fn split_fields(line: &str, delim: Option<char>) -> Vec<&str> {
-    match delim {
-        Some(d) => line.split(d).map(|f| f.trim().trim_matches('"')).collect(),
-        None => line.split_whitespace().collect(),
+/// Split a line into fields. `None` splits on runs of whitespace. A field
+/// may be quoted (`"BT 1, utara"`), and the delimiter inside the quotes
+/// then belongs to the field; `""` inside quotes is one quote mark.
+fn split_fields(line: &str, delim: Option<char>) -> Vec<String> {
+    let is_delim = |c: char| match delim {
+        Some(d) => c == d,
+        None => c.is_whitespace(),
+    };
+    let mut out = Vec::new();
+    let mut chars = line.chars().peekable();
+    loop {
+        // Leading blanks of a field (never a tab or space delimiter itself).
+        while let Some(&c) = chars.peek() {
+            if c.is_whitespace() && !is_delim(c) {
+                chars.next();
+            } else {
+                break;
+            }
+        }
+        if delim.is_none() {
+            while chars.peek().is_some_and(|c| c.is_whitespace()) {
+                chars.next();
+            }
+            if chars.peek().is_none() {
+                break;
+            }
+        }
+        let mut field = String::new();
+        let mut quoted = false;
+        if chars.peek() == Some(&'"') {
+            chars.next();
+            quoted = true;
+            while let Some(c) = chars.next() {
+                if c == '"' {
+                    if chars.peek() == Some(&'"') {
+                        chars.next();
+                        field.push('"');
+                    } else {
+                        break;
+                    }
+                } else {
+                    field.push(c);
+                }
+            }
+        }
+        let mut ended = true;
+        for c in chars.by_ref() {
+            if is_delim(c) {
+                ended = false;
+                break;
+            }
+            field.push(c);
+        }
+        // An unquoted field loses stray quote marks, as it always has.
+        let f = if quoted {
+            field.trim_end()
+        } else {
+            field.trim().trim_matches('"')
+        };
+        out.push(f.to_string());
+        if ended {
+            break;
+        }
     }
+    out
+}
+
+/// True when splitting on `delim` cut a field that is really two numbers
+/// separated by a blank, the sign that the file is not split on `delim`.
+fn splits_numbers(fields: &[String], comma: bool) -> bool {
+    fields.iter().any(|f| {
+        let mut parts = f.split_whitespace();
+        let (Some(a), Some(b)) = (parts.next(), parts.next()) else {
+            return false;
+        };
+        parse_num(a, comma).is_some() && parse_num(b, comma).is_some()
+    })
 }
 
 /// Pick the delimiter under which most sample lines hold at least two
-/// numbers. Ties go to tab, then semicolon, then comma, then whitespace.
-/// `None` means whitespace-separated.
+/// numbers, then the one that reads the most numbers. Remaining ties go to
+/// tab, then semicolon, then comma, then whitespace. `None` means
+/// whitespace-separated.
 fn detect_delimiter(lines: &[&str]) -> Option<char> {
     let sample: Vec<&str> = lines
         .iter()
@@ -81,51 +154,74 @@ fn detect_delimiter(lines: &[&str]) -> Option<char> {
         .collect();
     let score = |d: Option<char>| {
         let comma = decimal_comma_for(d);
-        sample
-            .iter()
-            .filter(|l| {
-                let f = split_fields(l, d);
-                f.len() >= 2 && f.iter().filter(|x| parse_num(x, comma).is_some()).count() >= 2
-            })
-            .count()
+        let (mut rows, mut numbers) = (0usize, 0usize);
+        for l in &sample {
+            let f = split_fields(l, d);
+            let n = f.iter().filter(|x| parse_num(x, comma).is_some()).count();
+            if f.len() >= 2 && n >= 2 && !(d.is_some() && splits_numbers(&f, comma)) {
+                rows += 1;
+                numbers += n;
+            }
+        }
+        (rows, numbers)
     };
     let mut best = (None, score(None));
     for d in [',', ';', '\t'] {
         let s = score(Some(d));
-        if s >= best.1 && s > 0 {
+        if s >= best.1 && s.0 > 0 {
             best = (Some(d), s);
         }
     }
     best.0
 }
 
-/// In AUTO order, whether a file whose rows are three numbers is point
-/// number, easting, northing (`P,E,N`, the usual total-station export)
-/// rather than easting, northing, height. It is when the first column is
-/// whole numbers and the third column holds map coordinates (10 km or more)
-/// on most rows; heights never reach that.
-fn three_numbers_are_pen(lines: &[&str], delim: Option<char>) -> bool {
+/// In AUTO order, the column order of the whole file, decided once from its
+/// first data rows so that every row is read the same way:
+///
+/// * a point name that is not a number in the first column means P E N;
+/// * with numbers only, map coordinates (10 km or more) say which columns
+///   hold E and N: a whole number then two map coordinates is P E N, two map
+///   coordinates then a smaller value is E N Z;
+/// * small local coordinates fall back to the field count: more than three
+///   columns carry a point name first.
+fn auto_order(lines: &[&str], delim: Option<char>) -> Order {
     let comma = decimal_comma_for(delim);
-    let (mut rows, mut pen) = (0usize, 0usize);
+    let big = |v: f64| v.abs() >= 10_000.0;
+    let (mut pen, mut enz, mut long_rows, mut rows) = (0usize, 0usize, 0usize, 0usize);
     for l in lines {
         let l = l.trim().trim_start_matches('\u{feff}');
         if l.is_empty() || l.starts_with('#') || l.starts_with("//") {
             continue;
         }
         let f = split_fields(l, delim);
-        if f.len() != 3 {
-            continue;
-        }
         let nums: Vec<Option<f64>> = f.iter().map(|x| parse_num(x, comma)).collect();
-        let (Some(a), Some(_), Some(c)) = (nums[0], nums[1], nums[2]) else {
-            continue;
-        };
+        if f.len() < 2 || nums.iter().flatten().count() < 2 {
+            continue; // a header or a broken line
+        }
+        if nums[0].is_none() {
+            return Order::Penzd;
+        }
         rows += 1;
-        if a.fract() == 0.0 && c.abs() >= 10_000.0 {
-            pen += 1;
+        if f.len() > 3 {
+            long_rows += 1;
+        }
+        match (nums[0], nums[1], nums.get(2).copied().flatten()) {
+            (Some(a), Some(b), Some(c)) if a.fract() == 0.0 && big(b) && big(c) => pen += 1,
+            (Some(a), Some(b), c) if big(a) && big(b) && !c.is_some_and(big) => enz += 1,
+            _ => {}
+        }
+        if rows >= 200 {
+            break;
         }
     }
-    rows > 0 && pen * 2 > rows
+    if pen != enz {
+        return if pen > enz { Order::Penzd } else { Order::Enz };
+    }
+    if long_rows * 2 > rows {
+        Order::Penzd
+    } else {
+        Order::Enz
+    }
 }
 
 fn parse_num(s: &str, decimal_comma: bool) -> Option<f64> {
@@ -133,7 +229,9 @@ fn parse_num(s: &str, decimal_comma: bool) -> Option<f64> {
     if t.is_empty() {
         return None;
     }
-    let t = if decimal_comma {
+    // A comma file can only hold a comma in a quoted field: one comma and no
+    // point there is a decimal comma ("236205,153").
+    let t = if decimal_comma || (t.matches(',').count() == 1 && !t.contains('.')) {
         t.replace(',', ".")
     } else {
         t.to_string()
@@ -141,12 +239,27 @@ fn parse_num(s: &str, decimal_comma: bool) -> Option<f64> {
     t.parse::<f64>().ok().filter(|v| v.is_finite())
 }
 
+/// Lines ending in LF, CR LF or a lone CR (old Mac exports).
+fn normalise_line_ends(text: &str) -> String {
+    text.replace("\r\n", "\n").replace('\r', "\n")
+}
+
 /// Parse a coordinate file's text.
 pub fn parse(text: &str, order: Order) -> CsvResult {
-    let lines: Vec<&str> = text.lines().collect();
+    let text = normalise_line_ends(text);
+    let lines: Vec<&str> = text.split('\n').collect();
     let delim = detect_delimiter(&lines);
     let decimal_comma = decimal_comma_for(delim);
-    let pen_file = order == Order::Auto && three_numbers_are_pen(&lines, delim);
+    let resolved = match order {
+        Order::Auto => auto_order(&lines, delim),
+        o => o,
+    };
+    let (name_col, e_col, n_col, z_col) = match resolved {
+        Order::Penzd | Order::Auto => (Some(0), 1, 2, 3),
+        Order::Pnezd => (Some(0), 2, 1, 3),
+        Order::Enz => (None, 0, 1, 2),
+        Order::Nez => (None, 1, 0, 2),
+    };
     let mut out = CsvResult::default();
     let mut first_data = true;
     let mut auto_counter = 0usize;
@@ -156,23 +269,8 @@ pub fn parse(text: &str, order: Order) -> CsvResult {
         if line.is_empty() || line.starts_with('#') || line.starts_with("//") {
             continue;
         }
-        let fields: Vec<&str> = split_fields(line, delim);
+        let fields = split_fields(line, delim);
         let num = |k: usize| fields.get(k).and_then(|f| parse_num(f, decimal_comma));
-        let resolved = match order {
-            // Up to three numeric columns: E N [Z], unless the file reads as
-            // P E N. Anything longer, or a non-numeric first column, carries
-            // a point name first.
-            Order::Auto if num(0).is_some() && fields.len() <= 3 && !pen_file => Order::Enz,
-            Order::Auto => Order::Penzd,
-            o => o,
-        };
-        let (name_col, e_col, n_col, z_col) = match resolved {
-            Order::Penzd => (Some(0), 1, 2, 3),
-            Order::Pnezd => (Some(0), 2, 1, 3),
-            Order::Enz => (None, 0, 1, 2),
-            Order::Nez => (None, 1, 0, 2),
-            Order::Auto => unreachable!(),
-        };
         let (e, n) = match (num(e_col), num(n_col)) {
             (Some(e), Some(n)) => (e, n),
             _ => {
@@ -191,7 +289,7 @@ pub fn parse(text: &str, order: Order) -> CsvResult {
         first_data = false;
         auto_counter += 1;
         let name = match name_col {
-            Some(c) => fields.get(c).map(|s| s.to_string()).unwrap_or_default(),
+            Some(c) => fields.get(c).cloned().unwrap_or_default(),
             None => auto_counter.to_string(),
         };
         let desc_col = z_col + 1;
@@ -207,7 +305,7 @@ pub fn parse(text: &str, order: Order) -> CsvResult {
             e,
             n,
             z,
-            description,
+            description: description.trim().to_string(),
             line: line_no,
         });
     }
@@ -307,5 +405,69 @@ mod tests {
         let r = parse("A,1,2,pagar tembok\n", Order::Penzd);
         assert_eq!(r.points[0].z, None);
         assert_eq!(r.points[0].description, "pagar tembok");
+    }
+
+    /// AUTO decides the order once for the whole file: an E,N,Z,D file whose
+    /// first row has no description is not read as P,E,N from row two on.
+    #[test]
+    fn auto_order_is_one_order_per_file() {
+        let r = parse("236205.1,817191.2,12.5\n236215.1,817191.2,12.4,patok\n", Order::Auto);
+        assert!(r.errors.is_empty(), "{:?}", r.errors);
+        assert_eq!(r.points.len(), 2);
+        for p in &r.points {
+            assert!(p.e > 236000.0 && p.n > 817000.0, "{p:?}");
+        }
+        assert_eq!(r.points[1].z, Some(12.4));
+        assert_eq!(r.points[1].description, "patok");
+        // P,E,N with a few rows carrying a height and a description.
+        let r = parse("1,236205.1,817191.2\n2,236215.1,817191.2,12.4,patok\n", Order::Auto);
+        assert_eq!(r.points[1].name, "2");
+        assert_eq!(r.points[1].e, 236215.1);
+        assert_eq!(r.points[0].name, "1");
+        assert_eq!(r.points[0].e, 236205.1);
+    }
+
+    /// Decimal commas in a blank-separated file of numbers only.
+    #[test]
+    fn spaces_with_decimal_commas_and_no_names() {
+        let r = parse("236205,153 817191,178 12,5\n236215,153 817191,178 12,4\n", Order::Auto);
+        assert!(r.errors.is_empty(), "{:?}", r.errors);
+        assert!(!r.skipped_header);
+        assert_eq!(r.points.len(), 2);
+        assert_eq!(r.points[0].e, 236205.153);
+        assert_eq!(r.points[0].n, 817191.178);
+        assert_eq!(r.points[0].z, Some(12.5));
+        let r = parse("1,5 2,5\n3,5 4,5\n", Order::Auto);
+        assert_eq!(r.points.len(), 2, "{:?}", r.errors);
+        assert_eq!((r.points[1].e, r.points[1].n), (3.5, 4.5));
+    }
+
+    /// Quoted fields keep their commas.
+    #[test]
+    fn quoted_fields() {
+        let r = parse(
+            "\"BT 1, utara\",236205.1,817191.2,12\nBT2,\"236205,153\",\"817191,178\",12\n\"BT \"\"3\"\"\",1.5,2.5\n",
+            Order::Auto,
+        );
+        assert!(r.errors.is_empty(), "{:?}", r.errors);
+        assert!(!r.skipped_header);
+        assert_eq!(r.points.len(), 3);
+        assert_eq!(r.points[0].name, "BT 1, utara");
+        assert_eq!(r.points[0].e, 236205.1);
+        assert_eq!(r.points[1].e, 236205.153);
+        assert_eq!(r.points[1].n, 817191.178);
+        assert_eq!(r.points[1].z, Some(12.0));
+        assert_eq!(r.points[2].name, "BT \"3\"");
+    }
+
+    /// Old Mac line ends (a lone CR).
+    #[test]
+    fn carriage_return_line_ends() {
+        let r = parse("P,E,N\rA,1,2\rB,3,4\r", Order::Auto);
+        assert_eq!(r.points.len(), 2, "{:?}", r.errors);
+        assert_eq!(r.points[1].line, 3);
+        let r = parse("A,1,2\r\nB,3,4\r\n", Order::Auto);
+        assert_eq!(r.points.len(), 2);
+        assert_eq!(r.points[1].line, 2);
     }
 }

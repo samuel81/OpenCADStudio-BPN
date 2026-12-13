@@ -223,14 +223,11 @@ pub fn fetch(host: &dyn HostApi, handles: &[Handle]) -> Vec<(Handle, EntityType)
 /// definitions (in block units) and paper-space layouts. The document reader
 /// lists every entity, so a layer scan finds those too.
 ///
-/// When every entity has the same owner there is nothing to sort out, and
-/// the document header is not read (it costs a full snapshot when the
-/// plugin runs out of process).
+/// Every entity is compared with the drawing's model-space block, even when
+/// they all share one owner: a drawing whose only parcel sits in a layout,
+/// or whose parcels all sit inside one block, must not be edited either.
 fn keep_model_space(host: &dyn HostApi, list: Vec<(Handle, EntityType)>) -> Vec<(Handle, EntityType)> {
-    let Some(first_owner) = list.first().map(|(_, e)| e.common().owner_handle) else {
-        return list;
-    };
-    if list.iter().all(|(_, e)| e.common().owner_handle == first_owner) {
+    if list.is_empty() {
         return list;
     }
     let ms = host.document().header.model_space_block_handle;
@@ -243,6 +240,11 @@ fn keep_model_space(host: &dyn HostApi, list: Vec<(Handle, EntityType)>) -> Vec<
             o == ms || o.is_null()
         })
         .collect()
+}
+
+/// The handles among `handles` whose entities are in model space.
+pub fn in_model_space(host: &dyn HostApi, handles: &[Handle]) -> Vec<Handle> {
+    fetch(host, handles).into_iter().map(|(h, _)| h).collect()
 }
 
 /// The parcels to work on: the selected polylines when something is
@@ -278,34 +280,43 @@ pub fn nib_labels(host: &dyn HostApi, layers: &LayerStandard) -> Vec<Label> {
 /// Create every layer of the standard that is missing. Returns how many
 /// were added.
 pub fn ensure_layers(host: &mut dyn HostApi, layers: &LayerStandard) -> usize {
-    layers
-        .layers
-        .iter()
-        .filter(|def| {
-            host.add_layer(LayerConfig {
-                name: def.name.clone(),
-                color: Some(Color::from_index(def.color as i16)),
-                linetype: Some(def.linetype.clone()),
-                plottable: Some(def.plottable),
-                description: Some(def.description.clone()),
-                ..Default::default()
-            })
-            .is_some()
-        })
-        .count()
+    layers.layers.iter().filter(|def| add_layer(host, def)).count()
 }
 
 /// Create one layer of the standard if it is missing.
 pub fn ensure_layer(host: &mut dyn HostApi, layers: &LayerStandard, role: LayerRole) {
-    let def = layers.get(role);
-    let _ = host.add_layer(LayerConfig {
+    add_layer(host, layers.get(role));
+}
+
+/// Add one layer; true when it was added now. The host refuses a layer
+/// whose linetype the drawing does not have (it would point at no
+/// linetype). Such a layer is made with Continuous instead, and the user is
+/// told which one.
+fn add_layer(host: &mut dyn HostApi, def: &bpn_core::layers::LayerDef) -> bool {
+    let config = |linetype: Option<String>| LayerConfig {
         name: def.name.clone(),
         color: Some(Color::from_index(def.color as i16)),
-        linetype: Some(def.linetype.clone()),
+        linetype,
         plottable: Some(def.plottable),
         description: Some(def.description.clone()),
         ..Default::default()
-    });
+    };
+    if host.add_layer(config(Some(def.linetype.clone()))).is_some() {
+        return true;
+    }
+    if def.linetype.eq_ignore_ascii_case("continuous") {
+        return false; // there already, as a rule
+    }
+    // Refused, or there already: without the linetype only a missing layer
+    // is added, so an existing one is left alone.
+    if host.add_layer(config(None)).is_some() {
+        host.push_info(&format!(
+            "Layer {} was made with linetype Continuous: this drawing has no linetype {} (load it with LINETYPE, then set it with LAYER).",
+            def.name, def.linetype
+        ));
+        return true;
+    }
+    false
 }
 
 // ── Builders ────────────────────────────────────────────────────────────

@@ -60,7 +60,10 @@ pub const KEYS: &[(&str, &str)] = &[
     ("DECIMAL_COMMA", "ON writes 12,34; OFF writes 12.34 (default ON)"),
     ("GAP_TOL", "gap/sliver tolerance in metres (default 0.05)"),
     ("EPS", "coincidence tolerance in metres (default 0.002)"),
-    ("NIB_PREFIX", "area code digits that start every new NIB (NONE clears it)"),
+    (
+        "NIB_PREFIX",
+        "area code digits that start every new NIB (NONE clears it)",
+    ),
     ("NIB_WIDTH", "digits in the NIB running number (default 5)"),
     ("LABEL_LATLON", "ON adds latitude/longitude to BPNLABEL (default OFF)"),
 ];

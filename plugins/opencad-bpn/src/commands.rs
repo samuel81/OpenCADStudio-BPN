@@ -65,8 +65,29 @@ pub fn split_command(cmd: &str) -> (String, &str) {
     }
 }
 
+/// The argument without one pair of surrounding quotes. A quote that is not
+/// matched at the other end belongs to the name (`O'Brien.csv`).
 pub(crate) fn unquote(s: &str) -> String {
-    s.trim().trim_matches('"').trim_matches('\'').to_string()
+    let t = s.trim();
+    for q in ['"', '\''] {
+        if t.len() >= 2 && t.starts_with(q) && t.ends_with(q) {
+            return t[1..t.len() - 1].to_string();
+        }
+    }
+    t.to_string()
+}
+
+/// A path as programs and the image reader expect it on Windows: without
+/// the `\\?\` prefix `canonicalize` adds. `\\?\UNC\server\share` is the
+/// network path `\\server\share`, not a relative `UNC\server\share`.
+pub fn plain_path(p: &str) -> String {
+    if let Some(rest) = p.strip_prefix(r"\\?\UNC\") {
+        format!(r"\\{rest}")
+    } else if let Some(rest) = p.strip_prefix(r"\\?\") {
+        rest.to_string()
+    } else {
+        p.to_string()
+    }
 }
 
 pub(crate) struct Ctx {
@@ -244,8 +265,11 @@ fn zone(host: &mut dyn HostApi, ctx: &mut Ctx, args: &str) {
     }
     match ctx.settings.set("ZONE", args) {
         Ok(msg) => {
+            // One undo step for the stored zone and the geolocation.
+            host.begin_undo_group("BPNZONE");
             save(host, &ctx.settings);
             apply_geolocation(host, ctx.settings.zone.unwrap());
+            host.end_undo_group();
             host.push_output(&format!(
                 "{msg}, central meridian {}°E. Drawing units: metres.",
                 ctx.settings.zone.unwrap().central_meridian()
@@ -289,10 +313,15 @@ fn set(host: &mut dyn HostApi, ctx: &mut Ctx, args: &str) {
     }
     match ctx.settings.set(key, value) {
         Ok(msg) => {
+            // One undo step for the stored settings and, for ZONE, the geolocation.
+            host.begin_undo_group("BPNSET");
             save(host, &ctx.settings);
             if key.eq_ignore_ascii_case("ZONE") {
-                apply_geolocation(host, ctx.settings.zone.unwrap());
+                if let Some(z) = ctx.settings.zone {
+                    apply_geolocation(host, z);
+                }
             }
+            host.end_undo_group();
             host.push_output(&msg);
         }
         Err(e) => host.push_error(&format!("BPNSET: {e}")),
@@ -310,8 +339,16 @@ fn layers(host: &mut dyn HostApi, ctx: &mut Ctx, args: &str) {
             }
         };
         let mut test = LayerStandard::default();
-        for w in test.apply_csv(&text) {
-            host.push_info(&format!("BPNLAYERS: {w} (skipped)"));
+        match test.try_apply_csv(&text) {
+            Ok(warnings) => {
+                for w in warnings {
+                    host.push_info(&format!("BPNLAYERS: {w} (skipped)"));
+                }
+            }
+            Err(e) => {
+                host.push_error(&format!("BPNLAYERS: {path}: {e}"));
+                return;
+            }
         }
         ctx.settings.layer_overrides = text
             .lines()
@@ -374,6 +411,7 @@ fn import(host: &mut dyn HostApi, ctx: &Ctx, args: &str) {
     doc::ensure_layer(host, &ctx.layers, LayerRole::SurveyLabel);
     let mut ents = Vec::with_capacity(res.points.len() * 2);
     let mut looks_geographic = 0usize;
+    let mut latitude_first = 0usize;
     let mut outside_tm3 = 0usize;
     for p in &res.points {
         let at = Pt::new(p.e, p.n);
@@ -383,13 +421,19 @@ fn import(host: &mut dyn HostApi, ctx: &Ctx, args: &str) {
         }
         if p.e.abs() <= 180.0 && p.n.abs() <= 90.0 {
             looks_geographic += 1;
+        } else if p.e.abs() <= 90.0 && p.n.abs() <= 180.0 {
+            latitude_first += 1;
         } else if !(0.0..=500_000.0).contains(&p.e) || !(0.0..=2_600_000.0).contains(&p.n) {
             outside_tm3 += 1;
         }
     }
+    let n_entities = ents.len();
     host.begin_undo_group("BPNIMPORT");
+    // The host keeps a NULL handle in the place of each entity it refused
+    // (on a locked layer, for example).
     let added = host.add_entities(ents);
     host.end_undo_group();
+    let refused = added.iter().filter(|h| h.is_null()).count();
     host.push_output(&format!(
         "BPNIMPORT: {} point(s) from {} in {:.0} ms{}.",
         res.points.len(),
@@ -400,8 +444,11 @@ fn import(host: &mut dyn HostApi, ctx: &Ctx, args: &str) {
         t0.elapsed().as_secs_f64() * 1000.0,
         if res.skipped_header { ", header skipped" } else { "" }
     ));
-    if added.len() < res.points.len() {
-        host.push_error("Some entities were refused by the drawing (locked layer?).");
+    if refused > 0 || added.len() < n_entities {
+        host.push_error(&format!(
+            "{} of the {n_entities} point(s) and name(s) were refused by the drawing (locked layer?).",
+            refused + n_entities.saturating_sub(added.len())
+        ));
     }
     for e in res.errors.iter().take(10) {
         host.push_info(&format!("  line {} skipped: {}", e.line, e.message));
@@ -414,29 +461,96 @@ fn import(host: &mut dyn HostApi, ctx: &Ctx, args: &str) {
             "{looks_geographic} point(s) look like latitude/longitude, not TM-3 metres. Use BPNGEO for those, or convert them first."
         ));
     }
+    if latitude_first > 0 {
+        host.push_error(&format!(
+            "{latitude_first} point(s) look like latitude/longitude with the latitude first. Use BPNGEO for those, or convert them first."
+        ));
+    }
     if outside_tm3 > 0 {
         host.push_info(&format!("{outside_tm3} point(s) fall outside the usual TM-3 range (E 0–500000, N 0–2600000). Check the column order."));
     }
     let _ = host.execute_command("ZOOM E");
 }
 
-fn find_on_path(names: &[&str]) -> Option<PathBuf> {
-    let path = std::env::var_os("PATH")?;
-    for dir in std::env::split_paths(&path) {
-        for n in names {
-            let c = dir.join(n);
-            if c.is_file() {
-                return Some(c);
+/// A program on PATH, as the shell would find it: empty PATH entries are
+/// skipped (they would mean the current folder), on Windows only the `.exe`
+/// is taken, and elsewhere the file has to be executable.
+fn find_on_path(name: &str) -> Option<PathBuf> {
+    find_in(&std::env::var_os("PATH")?, name)
+}
+
+fn find_in(path: &std::ffi::OsStr, name: &str) -> Option<PathBuf> {
+    std::env::split_paths(path)
+        .filter(|dir| !dir.as_os_str().is_empty())
+        .map(|dir| {
+            if cfg!(windows) {
+                dir.join(format!("{name}.exe"))
+            } else {
+                dir.join(name)
             }
-        }
-    }
-    None
+        })
+        .find(|c| is_program(c))
+}
+
+#[cfg(unix)]
+fn is_program(p: &Path) -> bool {
+    use std::os::unix::fs::PermissionsExt;
+    std::fs::metadata(p).is_ok_and(|m| m.is_file() && m.permissions().mode() & 0o111 != 0)
+}
+
+#[cfg(not(unix))]
+fn is_program(p: &Path) -> bool {
+    p.is_file()
+}
+
+/// What a converted basemap was made from, written next to it so a later
+/// run reuses it only for the very same source file. Modification times
+/// alone are not enough: a copy keeps the original's time on Windows.
+fn conversion_stamp(src: &Path) -> Option<String> {
+    let m = std::fs::metadata(src).ok()?;
+    let t = m.modified().ok()?.duration_since(std::time::UNIX_EPOCH).ok()?;
+    let path = std::fs::canonicalize(src).unwrap_or_else(|_| src.to_path_buf());
+    Some(format!(
+        "BPNBASEMAP conversion 1\nsource={}\nsize={}\nmodified={}.{:09}\n",
+        plain_path(&path.to_string_lossy()),
+        m.len(),
+        t.as_secs(),
+        t.subsec_nanos()
+    ))
+}
+
+/// The GeoTIFF a conversion of `src` goes to: the source's name and
+/// extension, so `peta.jp2` and `peta.ecw` never share one.
+pub fn converted_name(src: &Path) -> PathBuf {
+    let stem = src
+        .file_stem()
+        .map(|s| s.to_string_lossy().into_owned())
+        .unwrap_or_else(|| "basemap".into());
+    let ext = src
+        .extension()
+        .map(|e| e.to_string_lossy().to_ascii_lowercase())
+        .unwrap_or_default();
+    src.with_file_name(format!("{stem}_{ext}_bpn.tif"))
+}
+
+/// The record of what `out` was converted from.
+fn stamp_file(out: &Path) -> PathBuf {
+    let mut name = out.file_name().unwrap_or_default().to_os_string();
+    name.push(".src");
+    out.with_file_name(name)
 }
 
 /// Convert ECW / JPEG2000 / MrSID to a tiled GeoTIFF with the user's own
 /// GDAL. Nothing proprietary ships with the plugin.
 fn convert_with_gdal(host: &mut dyn HostApi, src: &Path) -> Option<PathBuf> {
-    let Some(gdal) = find_on_path(&["gdal_translate", "gdal_translate.exe"]) else {
+    let gdal = find_on_path("gdal_translate");
+    convert_image(host, gdal.as_deref(), src)
+}
+
+/// [`convert_with_gdal`] with the converter given, for tests.
+#[doc(hidden)]
+pub fn convert_image(host: &mut dyn HostApi, gdal: Option<&Path>, src: &Path) -> Option<PathBuf> {
+    let Some(gdal) = gdal else {
         host.push_error(
             "BPNBASEMAP: OpenCADStudio cannot read ECW/JP2/SID directly, and no gdal_translate was found on PATH.",
         );
@@ -451,72 +565,104 @@ fn convert_with_gdal(host: &mut dyn HostApi, src: &Path) -> Option<PathBuf> {
         host.push_output("            (or Export → Raster in QGIS / Global Mapper), then BPNBASEMAP out.tif.");
         return None;
     };
-    let stem = src
-        .file_stem()
-        .map(|s| s.to_string_lossy().into_owned())
-        .unwrap_or_else(|| "basemap".into());
-    let out = src.with_file_name(format!("{stem}_bpn.tif"));
-    let modified = |p: &Path| std::fs::metadata(p).and_then(|m| m.modified()).ok();
-    if out.is_file() && modified(&out) >= modified(src) {
+    // Absolute paths, so a file name that starts with "-" is never read as
+    // an option, in or out.
+    let input = std::fs::canonicalize(src)
+        .or_else(|_| std::path::absolute(src))
+        .map(|p| PathBuf::from(plain_path(&p.to_string_lossy())))
+        .unwrap_or_else(|_| src.to_path_buf());
+    let out = converted_name(&input);
+    let stamp = conversion_stamp(src);
+    let stamp_path = stamp_file(&out);
+    if out.is_file() && stamp.is_some() && std::fs::read_to_string(&stamp_path).ok() == stamp {
         host.push_info(&format!(
-            "BPNBASEMAP: using the GeoTIFF converted earlier, {}",
+            "BPNBASEMAP: using the GeoTIFF converted earlier from this same file, {}",
             out.display()
         ));
         return Some(out);
     }
-    // Write beside it under another name and rename at the end, so a stopped
-    // conversion never leaves a half-written file that a later run would use.
-    let part = src.with_file_name(format!("{stem}_bpn.part.tif"));
-    let _ = std::fs::remove_file(&part);
-    host.push_info(&format!("BPNBASEMAP: converting with {} …", gdal.display()));
+    // Write beside it under a name of this run's own and rename at the end,
+    // so a stopped conversion never leaves a half-written file that a later
+    // run would use, and two runs never write the same file.
+    let nonce = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_nanos())
+        .unwrap_or_default();
+    let part = out.with_extension(format!("{}-{nonce}.part.tif", std::process::id()));
+    host.push_info(&format!(
+        "BPNBASEMAP: converting with {} … A large image takes a while, and the conversion cannot be stopped from here.",
+        gdal.display()
+    ));
     let t0 = Instant::now();
-    let result = std::process::Command::new(&gdal)
-        .args([
-            "-of",
-            "GTiff",
-            "-co",
-            "TILED=YES",
-            "-co",
-            "COMPRESS=DEFLATE",
-            "-co",
-            "BIGTIFF=IF_SAFER",
-        ])
-        .arg(src)
-        .arg(&part)
-        .output();
-    let result = result.map(|o| {
-        let ok = o.status.success() && part.is_file() && std::fs::rename(&part, &out).is_ok();
-        (ok, o)
-    });
-    let _ = std::fs::remove_file(&part);
-    match result {
-        Ok((true, _)) => {
-            host.push_info(&format!(
-                "  done in {:.1} s → {}",
-                t0.elapsed().as_secs_f64(),
-                out.display()
-            ));
-            Some(out)
-        }
-        Ok((false, o)) => {
-            let err = String::from_utf8_lossy(&o.stderr);
-            let tail: Vec<&str> = err.lines().rev().take(3).collect();
-            host.push_error(&format!(
-                "BPNBASEMAP: gdal_translate failed: {}",
-                tail.into_iter().rev().collect::<Vec<_>>().join(" / ")
-            ));
-            if err.contains("not recognized") || err.contains("not supported") {
-                host.push_output(
-                    "  Either the file is damaged, or your GDAL cannot read this format (many GDAL builds have no ECW driver; QGIS/OSGeo4W builds usually do).",
-                );
-            }
-            None
-        }
+    let mut cmd = std::process::Command::new(gdal);
+    cmd.args([
+        "-of",
+        "GTiff",
+        "-co",
+        "TILED=YES",
+        "-co",
+        "COMPRESS=DEFLATE",
+        "-co",
+        "BIGTIFF=IF_SAFER",
+    ])
+    .arg(&input)
+    .arg(&part);
+    #[cfg(windows)]
+    {
+        use std::os::windows::process::CommandExt;
+        const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+        cmd.creation_flags(CREATE_NO_WINDOW);
+    }
+    let o = match cmd.output() {
+        Ok(o) => o,
         Err(e) => {
             host.push_error(&format!("BPNBASEMAP: could not run gdal_translate: {e}"));
-            None
+            return None;
+        }
+    };
+    if !o.status.success() || !part.is_file() {
+        let _ = std::fs::remove_file(&part);
+        let err = String::from_utf8_lossy(&o.stderr);
+        let tail: Vec<&str> = err.lines().rev().take(3).collect();
+        host.push_error(&format!(
+            "BPNBASEMAP: gdal_translate failed: {}",
+            tail.into_iter().rev().collect::<Vec<_>>().join(" / ")
+        ));
+        if err.contains("not recognized") || err.contains("not supported") {
+            host.push_output(
+                "  Either the file is damaged, or your GDAL cannot read this format (many GDAL builds have no ECW driver; QGIS/OSGeo4W builds usually do).",
+            );
+        }
+        return None;
+    }
+    // The old record goes first: if the rename below fails, nothing claims
+    // the old GeoTIFF came from this source.
+    let _ = std::fs::remove_file(&stamp_path);
+    if let Err(e) = std::fs::rename(&part, &out) {
+        host.push_error(&format!(
+            "BPNBASEMAP: the conversion worked, but {} could not be replaced ({e}).",
+            out.display()
+        ));
+        host.push_output(&format!(
+            "  The converted image is kept as {}. If the old one is attached or open elsewhere, detach or close it, then rename the new one, or attach it as it is with BPNBASEMAP.",
+            part.display()
+        ));
+        return None;
+    }
+    if let Some(stamp) = stamp {
+        if let Err(e) = std::fs::write(&stamp_path, stamp) {
+            host.push_info(&format!(
+                "  (could not write {}: {e}; the next run converts again)",
+                stamp_path.display()
+            ));
         }
     }
+    host.push_info(&format!(
+        "  done in {:.1} s → {}",
+        t0.elapsed().as_secs_f64(),
+        out.display()
+    ));
+    Some(out)
 }
 
 /// The world file next to an image, if there is one. Tries the short form
@@ -592,6 +738,7 @@ fn basemap(host: &mut dyn HostApi, ctx: &Ctx, args: &str) {
     // GDAL reads it.
     let mut epsg = None;
     let mut geographic = false;
+    let mut own_projection = false;
     let mut placement: Option<geotiff::Affine> = None;
     if matches!(ext.as_str(), "tif" | "tiff") {
         match std::fs::File::open(&path)
@@ -601,6 +748,7 @@ fn basemap(host: &mut dyn HostApi, ctx: &Ctx, args: &str) {
             Ok(info) => {
                 epsg = info.epsg();
                 geographic = info.is_geographic();
+                own_projection = info.model_type == Some(1) && epsg.is_none();
                 placement = info.affine();
             }
             Err(e) => host.push_info(&format!("BPNBASEMAP: could not read the GeoTIFF tags ({e}).")),
@@ -674,6 +822,9 @@ fn basemap(host: &mut dyn HostApi, ctx: &Ctx, args: &str) {
                 ));
                 return warp(host, z, &format!("out_{}.tif", z.epsg()));
             }
+            CrsMatch::Unknown if own_projection => host.push_info(&format!(
+                "BPNBASEMAP: the image is in a projection of its own with no EPSG code (a custom Transverse Mercator, for example); its coordinates are taken as TM-3 {z}. Check that it lines up with the parcels."
+            )),
             CrsMatch::Unknown => host.push_info(&format!(
                 "BPNBASEMAP: the image does not say its coordinate system; its coordinates are taken as TM-3 {z}."
             )),
@@ -702,7 +853,7 @@ fn basemap(host: &mut dyn HostApi, ctx: &Ctx, args: &str) {
     doc::ensure_layer(host, &ctx.layers, LayerRole::Basemap);
     let layer = ctx.layer(LayerRole::Basemap);
     let file = std::fs::canonicalize(&path).unwrap_or_else(|_| path.clone());
-    let file = file.to_string_lossy().trim_start_matches(r"\\?\").to_string();
+    let file = plain_path(&file.to_string_lossy());
     let (_, u, v) = placement.placement(0.0);
     let (x0, y0) = placement.at(0.0, 0.0);
     let image = doc::raster_image(&layer, &file, Pt::new(x0, y0), Pt::new(u.0, u.1), Pt::new(v.0, v.1));
@@ -903,6 +1054,19 @@ fn rezone_cmd(host: &mut dyn HostApi, ctx: &mut Ctx, args: &str) {
     let Some(current) = require_zone(host, ctx, "BPNREZONE") else {
         return;
     };
+    if args.is_empty() {
+        let prompt = if host.selection().is_empty() {
+            format!("BPNREZONE  Convert the whole drawing from {current} to which TM-3 zone?")
+        } else {
+            format!("BPNREZONE  The selected entities are in which TM-3 zone (they go into {current})?")
+        };
+        host.start_interactive(Box::new(AskText {
+            prompt,
+            verb: "BPNREZONE",
+            quote: false,
+        }));
+        return;
+    }
     let Some(other) = Tm3Zone::parse(args) else {
         host.push_error("BPNREZONE: give a TM-3 zone, e.g. BPNREZONE 49.1");
         return;
@@ -945,11 +1109,15 @@ fn rezone_cmd(host: &mut dyn HostApi, ctx: &mut Ctx, args: &str) {
             None => *skipped.entry(kind_name(e)).or_default() += 1,
         }
     }
-    host.end_undo_group();
     if whole {
+        // In the same undo step as the coordinates, so one U puts the zone
+        // back with them.
         ctx.settings.zone = Some(to);
         save(host, &ctx.settings);
         apply_geolocation(host, to);
+    }
+    host.end_undo_group();
+    if whole {
         host.push_output(&format!(
             "BPNREZONE: converted the whole drawing from {from} to {to}: {moved} entities in {:.0} ms.",
             t0.elapsed().as_secs_f64() * 1000.0
@@ -1064,7 +1232,8 @@ fn check(host: &mut dyn HostApi, ctx: &Ctx) {
 
     // Replace the previous markers.
     let err_layer = ctx.layer(LayerRole::Error);
-    let old = doc::handles_on_layer(host, &err_layer, &[]);
+    // Model space only: a block or a layout may use the same layer name.
+    let old = doc::in_model_space(host, &doc::handles_on_layer(host, &err_layer, &[]));
     doc::ensure_layer(host, &ctx.layers, LayerRole::Error);
     let h = ctx.h();
     let r = (h * 0.6).max(ctx.settings.gap_tol * 4.0).max(0.25);
@@ -1155,7 +1324,7 @@ fn check(host: &mut dyn HostApi, ctx: &Ctx) {
 }
 
 fn clear_errors(host: &mut dyn HostApi, ctx: &Ctx) {
-    let old = doc::handles_on_layer(host, &ctx.layer(LayerRole::Error), &[]);
+    let old = doc::in_model_space(host, &doc::handles_on_layer(host, &ctx.layer(LayerRole::Error), &[]));
     let n = old.len();
     if n > 0 {
         host.begin_undo_group("BPNCLEARERR");
@@ -1347,6 +1516,7 @@ fn centroid(host: &mut dyn HostApi, ctx: &Ctx) {
     };
     let inside = labels_inside(&parcels, &reader_points);
     let old: Vec<Handle> = inside.iter().flatten().map(|&i| reader_points[i].handle).collect();
+    let old = doc::in_model_space(host, &old);
     let mut ents = Vec::new();
     let mut failed = 0;
     for p in &parcels {
@@ -1836,5 +2006,55 @@ mod tests {
                 "{l}"
             );
         }
+    }
+
+    #[test]
+    fn plain_paths_for_windows() {
+        assert_eq!(plain_path(r"\\?\C:\peta\a.tif"), r"C:\peta\a.tif");
+        assert_eq!(plain_path(r"\\?\UNC\nas\peta\a.tif"), r"\\nas\peta\a.tif");
+        assert_eq!(plain_path(r"\\nas\peta\a.tif"), r"\\nas\peta\a.tif");
+        assert_eq!(plain_path("/home/u/a.tif"), "/home/u/a.tif");
+    }
+
+    #[test]
+    fn unquote_takes_only_a_matching_pair() {
+        assert_eq!(unquote("\"a b.csv\""), "a b.csv");
+        assert_eq!(unquote(" 'a b.csv' "), "a b.csv");
+        assert_eq!(unquote("O'Brien.csv"), "O'Brien.csv");
+        assert_eq!(unquote("data'"), "data'");
+        assert_eq!(unquote("'"), "'");
+    }
+
+    #[test]
+    fn converted_names_keep_the_extension() {
+        assert_eq!(
+            converted_name(Path::new("/d/peta.jp2")),
+            PathBuf::from("/d/peta_jp2_bpn.tif")
+        );
+        assert_ne!(
+            converted_name(Path::new("/d/peta.jp2")),
+            converted_name(Path::new("/d/peta.J2K"))
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn programs_on_path() {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = std::env::temp_dir().join(format!("bpn-path-{}", std::process::id()));
+        let (a, b) = (dir.join("a"), dir.join("b"));
+        std::fs::create_dir_all(&a).unwrap();
+        std::fs::create_dir_all(&b).unwrap();
+        // Not executable in a, executable in b: b's is the one.
+        std::fs::write(a.join("gdal_translate"), "").unwrap();
+        std::fs::write(b.join("gdal_translate"), "").unwrap();
+        std::fs::set_permissions(b.join("gdal_translate"), std::fs::Permissions::from_mode(0o755)).unwrap();
+        let path = std::env::join_paths([a.as_path(), b.as_path()]).unwrap();
+        assert_eq!(find_in(&path, "gdal_translate"), Some(b.join("gdal_translate")));
+        // An empty entry is not the current folder.
+        assert!(Path::new("tools/stage.sh").is_file());
+        assert_eq!(find_in(std::ffi::OsStr::new(""), "tools/stage.sh"), None);
+        assert_eq!(find_in(std::ffi::OsStr::new(":"), "tools/stage.sh"), None);
+        std::fs::remove_dir_all(&dir).ok();
     }
 }

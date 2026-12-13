@@ -206,7 +206,11 @@ ships with this plugin. Two ways to use ECW imagery:
 1. Install GDAL with its ECW driver yourself (QGIS and OSGeo4W builds include
    it). `BPNBASEMAP file.ecw` then finds `gdal_translate` on your `PATH`,
    converts the file once to a tiled, compressed GeoTIFF next to it
-   (`file_bpn.tif`) and attaches that.
+   (`file_ecw_bpn.tif`, with a small `.src` note of the file it came from)
+   and attaches that. The next run reuses it only while the ECW is the same
+   file (same size and time); a changed ECW is converted again. A large
+   image takes a while to convert, and the conversion cannot be stopped
+   from inside OpenCADStudio.
 2. Convert it yourself and attach the result:
    `gdal_translate -of GTiff -co TILED=YES -co COMPRESS=DEFLATE in.ecw out.tif`
    (or Export → Raster in QGIS or Global Mapper), then `BPNBASEMAP out.tif`.

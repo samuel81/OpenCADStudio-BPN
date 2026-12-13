@@ -33,6 +33,8 @@ pub struct GeoInfo {
     /// GTRasterTypeGeoKey says PixelIsPoint: the model coordinates name
     /// pixel centres, not pixel corners.
     pub pixel_is_point: bool,
+    /// GTModelTypeGeoKey (1024): 1 projected, 2 geographic, 3 geocentric.
+    pub model_type: Option<u16>,
 }
 
 /// Where an image's pixel corners fall in the drawing: X = a·col + b·row + c,
@@ -129,13 +131,28 @@ impl GeoInfo {
     }
 
     /// Latitude/longitude only, with no projection.
+    ///
+    /// The model type key decides when the file has one: a projection the
+    /// file defines itself (a custom Transverse Mercator, say) still carries
+    /// the geographic CRS it is based on, and that does not make the pixels
+    /// lat/long.
     pub fn is_geographic(&self) -> bool {
-        self.projected_epsg.is_none() && self.geographic_epsg.is_some()
+        match self.model_type {
+            Some(t) => t == MODEL_GEOGRAPHIC,
+            None => self.projected_epsg.is_none() && self.geographic_epsg.is_some(),
+        }
     }
 
-    /// The image's EPSG code, projected preferred.
+    /// The image's EPSG code, projected preferred. A projected image whose
+    /// projection has no EPSG code gives `None`, never its base geographic
+    /// code.
     pub fn epsg(&self) -> Option<u16> {
-        self.projected_epsg.or(self.geographic_epsg)
+        match self.model_type {
+            Some(MODEL_PROJECTED) => self.projected_epsg,
+            Some(MODEL_GEOGRAPHIC) => self.geographic_epsg,
+            Some(_) => None,
+            None => self.projected_epsg.or(self.geographic_epsg),
+        }
     }
 }
 
@@ -145,6 +162,9 @@ const TAG_PIXEL_SCALE: u16 = 33550;
 const TAG_TIEPOINT: u16 = 33922;
 const TAG_TRANSFORMATION: u16 = 34264;
 const TAG_GEOKEYS: u16 = 34735;
+const KEY_MODEL_TYPE: u16 = 1024;
+const MODEL_PROJECTED: u16 = 1;
+const MODEL_GEOGRAPHIC: u16 = 2;
 const KEY_RASTER_TYPE: u16 = 1025;
 const RASTER_PIXEL_IS_POINT: u16 = 2;
 const KEY_GEOGRAPHIC: u16 = 2048;
@@ -247,7 +267,9 @@ pub fn read<R: Read + Seek>(mut r: R) -> Result<GeoInfo, String> {
         } else {
             en.u32(&e[4..8]) as u64
         };
-        let total = size as u64 * n;
+        let Some(total) = (size as u64).checked_mul(n) else {
+            continue;
+        };
         if total > 1 << 20 {
             continue;
         }
@@ -320,6 +342,7 @@ pub fn read<R: Read + Seek>(mut r: R) -> Result<GeoInfo, String> {
                 KEY_PROJECTED if value != 32767 => info.projected_epsg = Some(value),
                 KEY_GEOGRAPHIC if value != 32767 => info.geographic_epsg = Some(value),
                 KEY_RASTER_TYPE => info.pixel_is_point = value == RASTER_PIXEL_IS_POINT,
+                KEY_MODEL_TYPE => info.model_type = Some(value),
                 _ => {}
             }
         }
@@ -329,12 +352,20 @@ pub fn read<R: Read + Seek>(mut r: R) -> Result<GeoInfo, String> {
 
 /// Parse a world file (`.tfw`, `.jgw`, `.wld`, `.eww` …): six numbers
 /// `a d b e c f` for `X = a·col + b·row + c`, `Y = d·col + e·row + f`.
+///
+/// Anything else in the file (a seventh number, a word, a number that does
+/// not parse) refuses it, because a dropped token would shift the rest into
+/// the wrong slots.
 pub fn parse_world_file(text: &str) -> Option<[f64; 6]> {
-    let v: Vec<f64> = text
-        .split_whitespace()
-        .filter_map(|t| t.replace(',', ".").parse().ok())
-        .collect();
-    (v.len() >= 6).then(|| [v[0], v[1], v[2], v[3], v[4], v[5]])
+    let mut v = Vec::with_capacity(6);
+    for t in text.split_whitespace() {
+        let n: f64 = t.replace(',', ".").parse().ok()?;
+        if !n.is_finite() {
+            return None;
+        }
+        v.push(n);
+    }
+    (v.len() == 6).then(|| [v[0], v[1], v[2], v[3], v[4], v[5]])
 }
 
 /// How an image's CRS relates to the drawing's TM-3 zone.
@@ -478,5 +509,70 @@ mod tests {
         let w = parse_world_file("0.25\n0.0\n0.0\n-0.25\n236000.125\n817999.875\n").unwrap();
         assert_eq!(w, [0.25, 0.0, 0.0, -0.25, 236000.125, 817999.875]);
         assert!(parse_world_file("1 2 3").is_none());
+        // Stray text or a seventh number refuses the file, not shifts it.
+        assert!(parse_world_file("0.25 0 x 0 -0.25 236000 818000").is_none());
+        assert!(parse_world_file("0.25 0 0 -0.25 236000 818000 7").is_none());
+        assert!(parse_world_file("0.25 0 0 -0.25 236000 NaN").is_none());
+        assert_eq!(
+            parse_world_file("0,25 0 0 -0,25 236000,5 818000").unwrap(),
+            [0.25, 0.0, 0.0, -0.25, 236000.5, 818000.0]
+        );
+    }
+
+    /// A BigTIFF directory entry whose count times size does not fit in 64
+    /// bits is skipped, not multiplied into a panic.
+    #[test]
+    fn huge_bigtiff_counts_are_skipped() {
+        let mut out = Vec::new();
+        out.extend_from_slice(b"II");
+        out.extend_from_slice(&43u16.to_le_bytes());
+        out.extend_from_slice(&8u16.to_le_bytes());
+        out.extend_from_slice(&0u16.to_le_bytes());
+        out.extend_from_slice(&16u64.to_le_bytes());
+        out.extend_from_slice(&1u64.to_le_bytes());
+        out.extend_from_slice(&TAG_PIXEL_SCALE.to_le_bytes());
+        out.extend_from_slice(&12u16.to_le_bytes());
+        out.extend_from_slice(&(1u64 << 61).to_le_bytes());
+        out.extend_from_slice(&0u64.to_le_bytes());
+        out.extend_from_slice(&0u64.to_le_bytes());
+        let info = read(Cursor::new(out)).unwrap();
+        assert_eq!(info.pixel_scale, None);
+    }
+
+    /// GeoKeys as GDAL writes them for a projection with no EPSG code: model
+    /// type projected, projected CRS user-defined, geographic CRS 4326.
+    fn keys_file(model: u16, projected: u16, geographic: u16) -> Vec<u8> {
+        let mut out = Vec::new();
+        out.extend_from_slice(b"II");
+        out.extend_from_slice(&42u16.to_le_bytes());
+        out.extend_from_slice(&8u32.to_le_bytes());
+        let keys: Vec<u8> = [
+            1u16, 1, 0, 3, 1024, 0, 1, model, 2048, 0, 1, geographic, 3072, 0, 1, projected,
+        ]
+        .iter()
+        .flat_map(|v| v.to_le_bytes())
+        .collect();
+        out.extend_from_slice(&1u16.to_le_bytes());
+        out.extend_from_slice(&TAG_GEOKEYS.to_le_bytes());
+        out.extend_from_slice(&3u16.to_le_bytes());
+        out.extend_from_slice(&16u32.to_le_bytes());
+        out.extend_from_slice(&(8u32 + 2 + 12 + 4).to_le_bytes());
+        out.extend_from_slice(&0u32.to_le_bytes());
+        out.extend(keys);
+        out
+    }
+
+    #[test]
+    fn user_defined_projection_is_not_lat_long() {
+        let info = read(Cursor::new(keys_file(1, 32767, 4326))).unwrap();
+        assert_eq!(info.model_type, Some(1));
+        assert!(!info.is_geographic());
+        assert_eq!(info.epsg(), None);
+        let info = read(Cursor::new(keys_file(2, 32767, 4326))).unwrap();
+        assert!(info.is_geographic());
+        assert_eq!(info.epsg(), Some(4326));
+        let info = read(Cursor::new(keys_file(1, 23834, 4326))).unwrap();
+        assert!(!info.is_geographic());
+        assert_eq!(info.epsg(), Some(23834));
     }
 }
