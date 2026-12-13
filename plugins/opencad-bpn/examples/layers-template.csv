@@ -1,0 +1,17 @@
+# BPNLAYERS template: copy, rename layers to your office standard, then run
+#   BPNLAYERS C:\path\to\layers.csv
+# role,name,colour(ACI 1-255),linetype,description
+role,name,color,linetype,description
+parcel,BPN_BIDANG,7,Continuous,Batas bidang tanah
+nib,BPN_NIB,3,Continuous,Nomor Identifikasi Bidang
+centroid,BPN_CENTROID,3,Continuous,Titik pusat bidang
+boundary_mark,BPN_TITIK_BATAS,1,Continuous,Tanda batas
+corner_number,BPN_NO_TITIK,2,Continuous,Nomor titik batas
+side_length,BPN_JARAK,4,Continuous,Jarak sisi bidang
+area,BPN_LUAS,6,Continuous,Luas bidang
+coord_table,BPN_TABEL_KOORDINAT,7,Continuous,Daftar koordinat
+survey_point,BPN_TITIK_UKUR,1,Continuous,Titik hasil ukur
+survey_label,BPN_NAMA_TITIK,2,Continuous,Nama titik ukur
+coord_label,BPN_LABEL_KOORDINAT,5,Continuous,Label koordinat
+error,BPN_ERROR,1,Continuous,Penanda kesalahan topologi
+basemap,BPN_PETA_DASAR,8,Continuous,Peta dasar / citra
