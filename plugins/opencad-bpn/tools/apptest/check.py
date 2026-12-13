@@ -299,7 +299,7 @@ for e in d.modelspace().query("IMAGE"):
         bad(os.path.basename(f), "corners", ul, lr, "GDAL", gul, glr)
     if e.dxf.layer != "BPN_PETA_DASAR":
         bad(os.path.basename(f), "on layer", e.dxf.layer)
-if sorted(placed) != sorted(["z482.tif", "z482_bpn.tif", "z482_bpn.tif", "z482.png", "rot.png", "pip.tif"]):
+if sorted(placed) != sorted(["z482.tif", "z482_jp2_bpn.tif", "z482_jp2_bpn.tif", "z482.png", "rot.png", "pip.tif"]):
     bad("pictures placed:", placed)
 # pip.tif is PixelIsPoint: without the half-pixel shift it would sit at 236000.5
 raw = subprocess.check_output(["gdalinfo", os.path.join(W, "img", "pip.tif")],
